@@ -17,8 +17,8 @@ use crate::{
     colab_channel::{
         web::{inspect_colab_profile, materialize_ss_outputs},
         workflow::{
-            colab_profile_spec, normalize_colab_sampler, COLAB_ALLOWED_LORAS,
-            COLAB_DEFAULT_SAMPLER, COLAB_WORKFLOW_LABEL,
+            colab_profile_for_model, colab_profile_spec, normalize_colab_sampler,
+            COLAB_ALLOWED_LORAS, COLAB_DEFAULT_SAMPLER, COLAB_WORKFLOW_LABEL,
         },
     },
     commands,
@@ -640,6 +640,229 @@ fn resolve_preset_from_collection(
         .cloned())
 }
 
+fn normalize_asset_key(value: &str) -> String {
+    value.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn f64_approx_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+fn preset_matches_submit(
+    preset: &StoredPresetEntry,
+    submit_input: &ComfySubmitInput,
+    channel: &str,
+) -> bool {
+    let settings = &preset.settings;
+    if !f64_approx_eq(
+        settings.primary_resolution_megapixels,
+        submit_input.primary_resolution_megapixels,
+    ) || settings.primary_video_steps != submit_input.primary_video_steps
+        || !f64_approx_eq(settings.primary_brightness, submit_input.primary_brightness)
+        || !f64_approx_eq(settings.primary_contrast, submit_input.primary_contrast)
+        || !f64_approx_eq(settings.primary_saturation, submit_input.primary_saturation)
+        || !f64_approx_eq(settings.lora_strength, submit_input.lora_strength)
+    {
+        return false;
+    }
+
+    if channel == "colab" {
+        let preset_sampler = normalize_colab_sampler(settings.colab_sampler.as_deref())
+            .unwrap_or_else(|_| COLAB_DEFAULT_SAMPLER.to_owned());
+        let submit_sampler = normalize_colab_sampler(submit_input.colab_sampler.as_deref())
+            .unwrap_or_else(|_| COLAB_DEFAULT_SAMPLER.to_owned());
+        if preset_sampler != submit_sampler {
+            return false;
+        }
+    } else {
+        if !f64_approx_eq(
+            settings.primary_upscale_factor,
+            submit_input.primary_upscale_factor,
+        ) || (settings.primary_audio_steps != submit_input.primary_audio_steps
+            && settings.primary_audio_steps.max(settings.primary_video_steps)
+                != submit_input.primary_audio_steps)
+            || !f64_approx_eq(
+                settings.secondary_resolution_megapixels,
+                submit_input.secondary_resolution_megapixels,
+            )
+            || settings.secondary_scheduler_steps != submit_input.secondary_scheduler_steps
+            || !f64_approx_eq(
+                settings.secondary_brightness,
+                submit_input.secondary_brightness,
+            )
+            || !f64_approx_eq(settings.secondary_contrast, submit_input.secondary_contrast)
+            || !f64_approx_eq(
+                settings.secondary_saturation,
+                submit_input.secondary_saturation,
+            )
+        {
+            return false;
+        }
+        if let Some(sec_lora) = settings.secondary_lora_name.as_deref() {
+            if normalize_asset_key(sec_lora)
+                != normalize_asset_key(submit_input.secondary_lora_name.as_deref().unwrap_or(""))
+            {
+                return false;
+            }
+        }
+        if let Some(sec_strength) = settings.secondary_lora_strength {
+            if !f64_approx_eq(
+                sec_strength,
+                submit_input.secondary_lora_strength.unwrap_or(1.0),
+            ) {
+                return false;
+            }
+        }
+        if let Some(sec_bypassed) = settings.secondary_lora_bypassed {
+            if sec_bypassed != submit_input.secondary_lora_bypassed.unwrap_or(true) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(model) = settings
+        .diffusion_model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if normalize_asset_key(model) != normalize_asset_key(&submit_input.diffusion_model_name) {
+            return false;
+        }
+    }
+    if let Some(lora_name) = settings.lora_name.as_deref() {
+        if normalize_asset_key(lora_name) != normalize_asset_key(&submit_input.lora_name) {
+            return false;
+        }
+    }
+    if let Some(bypassed) = settings.lora_bypassed {
+        if bypassed != submit_input.lora_bypassed {
+            return false;
+        }
+    }
+
+    let submit_styles = submit_input.style_loras.as_deref().unwrap_or(&[]);
+    if settings.style_loras.len() != submit_styles.len() {
+        return false;
+    }
+    for (pslot, sslot) in settings.style_loras.iter().zip(submit_styles.iter()) {
+        if normalize_asset_key(&pslot.name) != normalize_asset_key(&sslot.name)
+            || !f64_approx_eq(pslot.strength, sslot.strength)
+            || pslot.bypassed != sslot.bypassed
+        {
+            return false;
+        }
+        if channel != "colab"
+            && (pslot.apply_to_secondary != sslot.apply_to_secondary
+                || pslot.apply_to_second_pass.unwrap_or(pslot.apply_to_secondary)
+                    != sslot.apply_to_second_pass.unwrap_or(sslot.apply_to_secondary))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn find_matching_preset_in_collection(
+    collection: &StoredPresetCollection,
+    submit_input: &ComfySubmitInput,
+    channel: &str,
+) -> Option<StoredPresetEntry> {
+    let matches: Vec<&StoredPresetEntry> = collection
+        .presets
+        .iter()
+        .filter(|preset| preset_matches_submit(preset, submit_input, channel))
+        .collect();
+    matches
+        .iter()
+        .copied()
+        .find(|preset| preset.id == collection.default_preset_id)
+        .or_else(|| matches.first().copied())
+        .cloned()
+}
+
+fn infer_node_preset_collection(
+    settings: &BTreeMap<String, String>,
+    content: &Value,
+    channel: &str,
+    config_colab_profile: &str,
+) -> StoredPresetCollection {
+    if channel == "colab" {
+        let rev = content
+            .get("workflowModuleRevision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "dasiwa" | "cobijada"))
+            .map(str::to_owned);
+        let inferred_from_model = content
+            .get("generationDiffusionModelName")
+            .or_else(|| content.get("generationDiffusionModelOverride"))
+            .and_then(Value::as_str)
+            .and_then(colab_profile_for_model)
+            .map(|spec| spec.id.to_owned());
+        let fallback_cfg = colab_profile_spec(config_colab_profile).map(|spec| spec.id.to_owned());
+        let profile = rev
+            .or(inferred_from_model)
+            .or(fallback_cfg)
+            .unwrap_or_else(|| "dasiwa".to_owned());
+        load_colab_presets(settings, &profile)
+    } else {
+        load_local_presets(settings)
+    }
+}
+
+fn resolve_node_preset_identity(
+    settings: &BTreeMap<String, String>,
+    content: &Value,
+    config_colab_profile: &str,
+) -> (Option<String>, Option<String>) {
+    let node_channel = content
+        .get("generationChannel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    if ProviderId::from_str(node_channel).is_some() {
+        return (None, None);
+    }
+
+    let mut tmp = default_submit_input("", "");
+    apply_node_content_to_submit(content, node_channel, &mut tmp);
+    if node_channel == "colab" {
+        tmp.colab_mode = true;
+        tmp.primary_upscale_factor = 1.0;
+        tmp.primary_audio_steps = tmp.primary_video_steps;
+    }
+
+    let collection = infer_node_preset_collection(settings, content, node_channel, config_colab_profile);
+    if let Some(matched) = find_matching_preset_in_collection(&collection, &tmp, node_channel) {
+        return (Some(matched.id), Some(matched.name));
+    }
+
+    let stored_id = content
+        .get("generationPresetId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let stored_name = content
+        .get("generationPresetName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(name) = stored_name {
+        let id_missing_from_collection = stored_id
+            .as_deref()
+            .is_none_or(|id| !collection.presets.iter().any(|p| p.id == id));
+        if collection.presets.is_empty() || id_missing_from_collection {
+            return (stored_id, Some(name));
+        }
+    }
+    (None, None)
+}
+
 fn list_video_modules(state: &WebState) -> Result<Vec<WorkflowModuleRecord>, String> {
     let modules = commands::list_workflow_modules(
         state.handle.clone(),
@@ -1012,7 +1235,12 @@ fn extract_prompt_node_fields(node: &NodeRecord) -> ActivePromptFields {
     }
 }
 
-fn summarize_node(state: &WebState, node: &NodeRecord, edges: &[crate::models::EdgeRecord]) -> Value {
+fn summarize_node(
+    state: &WebState,
+    web_settings: &BTreeMap<String, String>,
+    node: &NodeRecord,
+    edges: &[crate::models::EdgeRecord],
+) -> Value {
     let mut normalized = serde_json::to_value(node).unwrap_or(Value::Null);
     rpc::normalize_result(state, &mut normalized);
     let content = normalized.get("content").cloned().unwrap_or(Value::Null);
@@ -1102,6 +1330,13 @@ fn summarize_node(state: &WebState, node: &NodeRecord, edges: &[crate::models::E
             .get("externalEnableSound")
             .cloned()
             .unwrap_or(Value::Null);
+        let (preset_id, preset_name) = resolve_node_preset_identity(
+            web_settings,
+            &node.content,
+            &state.config.colab_profile,
+        );
+        summary["presetId"] = json!(preset_id);
+        summary["presetName"] = json!(preset_name);
         summary["aspectRatio"] = content
             .get("generationAspectRatio")
             .cloned()
@@ -1162,11 +1397,15 @@ async fn get_canvas_nodes(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let web_settings = {
+        let _guard = state.settings_guard.lock().await;
+        read_web_settings(&state)
+    };
     let nodes = snapshot
         .nodes
         .iter()
         .filter(|node| kind_filter.is_none_or(|kind| node.kind == kind))
-        .map(|node| summarize_node(&state, node, &snapshot.edges))
+        .map(|node| summarize_node(&state, &web_settings, node, &snapshot.edges))
         .collect::<Vec<_>>();
     Json(json!({
         "ok": true,
@@ -2419,6 +2658,7 @@ fn build_video_generation_snapshot(
     prompt_node_title: &str,
     prompt_version_id: &str,
     prompt_version_label: &str,
+    preset_id: Option<&str>,
     preset_name: &str,
     submit_input: &ComfySubmitInput,
     workflow_module_revision: &str,
@@ -2429,6 +2669,9 @@ fn build_video_generation_snapshot(
     video_refs: &[String],
 ) -> Value {
     let mut map = Map::new();
+    if let Some(pid) = preset_id {
+        map.insert("presetId".into(), json!(pid));
+    }
     map.insert("presetName".into(), json!(preset_name));
     map.insert("prompt".into(), json!(prompt));
     map.insert("promptInformation".into(), json!(prompt_info));
@@ -2562,6 +2805,15 @@ fn job_response_json(job: &AgentJobRecord) -> Value {
     let prompt_node_id = snap_str("promptNodeId");
     let prompt_version_id = snap_str("promptVersionId");
     let prompt_version_label = snap_str("promptVersionLabel");
+    let preset_id = snap_str("presetId");
+    let duration_seconds = job
+        .snapshot
+        .get("durationSeconds")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let aspect_ratio = snap_str("aspectRatio");
+    let is_external = ProviderId::from_str(&job.channel).is_some()
+        || job.snapshot.get("externalProvider").is_some();
     let mut payload = json!({
         "jobId": job.id,
         "requestId": job.request_id,
@@ -2569,7 +2821,10 @@ fn job_response_json(job: &AgentJobRecord) -> Value {
         "canvasId": job.canvas_id,
         "channel": job.channel,
         "entryMode": job.entry_mode,
+        "presetId": preset_id,
         "presetName": job.preset_name,
+        "durationSeconds": duration_seconds,
+        "aspectRatio": aspect_ratio,
         "status": job.status,
         "clientId": job.client_id,
         "promptId": job.prompt_id,
@@ -2589,9 +2844,7 @@ fn job_response_json(job: &AgentJobRecord) -> Value {
         "createdAt": job.created_at,
         "updatedAt": job.updated_at,
     });
-    if ProviderId::from_str(&job.channel).is_some()
-        || job.snapshot.get("externalProvider").is_some()
-    {
+    if is_external {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "externalJobId".to_owned(),
@@ -2614,6 +2867,25 @@ fn job_response_json(job: &AgentJobRecord) -> Value {
                 job.snapshot.get("quoteSummary").cloned().unwrap_or(Value::Null),
             );
         }
+    } else if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "effectiveMegapixels".to_owned(),
+            job.snapshot
+                .get("primaryResolutionMegapixels")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "effectiveSteps".to_owned(),
+            job.snapshot
+                .get("primaryVideoSteps")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "effectiveDiffusionModel".to_owned(),
+            json!(snap_str("diffusionModelName")),
+        );
     }
     payload
 }
@@ -2746,7 +3018,11 @@ fn apply_node_content_to_submit(
     if let Some(model) = get_str("generationDiffusionModelOverride").or_else(|| get_str("generationDiffusionModelName")) {
         submit_input.diffusion_model_name = model;
     }
-    if let Some(lora) = get_str("generationLoraName") {
+    if let Some(lora) = content
+        .get("generationLoraName")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+    {
         submit_input.lora_name = lora;
     }
     if let Some(strength) = get_f64("generationLoraStrength") {
@@ -2755,7 +3031,11 @@ fn apply_node_content_to_submit(
     if let Some(bypassed) = get_bool("generationLoraBypassed") {
         submit_input.lora_bypassed = bypassed;
     }
-    if let Some(lora) = get_str("generationSecondaryLoraName") {
+    if let Some(lora) = content
+        .get("generationSecondaryLoraName")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+    {
         submit_input.secondary_lora_name = Some(lora);
     }
     if let Some(strength) = get_f64("generationSecondaryLoraStrength") {
@@ -2844,45 +3124,43 @@ fn default_submit_input(server_url: &str, client_id: &str) -> ComfySubmitInput {
     }
 }
 
-fn build_generator_content(
+fn apply_effective_config_to_generator_map(
+    map: &mut Map<String, Value>,
     submit_input: &ComfySubmitInput,
     channel: &str,
     mode: &str,
     workflow_module_revision: &str,
+    preset_id: Option<&str>,
+    preset_name: Option<&str>,
     external_cfg: Option<&ResolvedExternalConfig>,
-) -> Value {
-    let mut map = Map::new();
-    map.insert("provider".into(), json!(""));
-    map.insert("model".into(), json!(""));
-    map.insert("status".into(), json!("idle"));
+    is_new_node: bool,
+) {
+    map.insert("generationMode".into(), json!(mode));
+    map.insert("generationChannel".into(), json!(channel));
+    map.insert("generationDuration".into(), json!(submit_input.duration_seconds));
+    map.insert("generationAspectRatio".into(), json!(submit_input.aspect_ratio));
+    map.insert("seedMode".into(), json!(submit_input.seed_mode));
+    map.insert("generationSeed".into(), json!(submit_input.seed));
+
+    if let Some(cfg) = external_cfg {
+        apply_external_fields_to_map(map, cfg);
+        map.remove("generationPresetId");
+        map.remove("generationPresetName");
+        return;
+    }
+
     map.insert(
         "secondarySamplingEnabled".into(),
         json!(submit_input.secondary_sampling_enabled),
     );
-    map.insert("generationMode".into(), json!(mode));
-    map.insert("generationChannel".into(), json!(channel));
     map.insert(
         "workflowModuleId".into(),
         json!(submit_input.workflow_module_id.clone().unwrap_or_default()),
     );
     map.insert("workflowModuleRevision".into(), json!(workflow_module_revision));
     map.insert(
-        "generationDiffusionModelName".into(),
-        json!(submit_input.diffusion_model_name),
-    );
-    map.insert(
-        "generationDiffusionModelOverride".into(),
-        json!(submit_input.diffusion_model_name),
-    );
-    map.insert("generationDuration".into(), json!(submit_input.duration_seconds));
-    map.insert("generationAspectRatio".into(), json!(submit_input.aspect_ratio));
-    map.insert(
         "generationPrimaryResolution".into(),
         json!(submit_input.primary_resolution_megapixels),
-    );
-    map.insert(
-        "generationSecondaryResolution".into(),
-        json!(submit_input.secondary_resolution_megapixels),
     );
     map.insert(
         "generationPrimaryVideoSteps".into(),
@@ -2891,14 +3169,6 @@ fn build_generator_content(
     map.insert(
         "generationPrimaryAudioSteps".into(),
         json!(submit_input.primary_audio_steps),
-    );
-    map.insert(
-        "generationSecondarySchedulerSteps".into(),
-        json!(submit_input.secondary_scheduler_steps),
-    );
-    map.insert(
-        "generationPrimaryUpscaleFactor".into(),
-        json!(submit_input.primary_upscale_factor),
     );
     map.insert(
         "generationPrimaryBrightness".into(),
@@ -2912,58 +3182,177 @@ fn build_generator_content(
         "generationPrimarySaturation".into(),
         json!(submit_input.primary_saturation),
     );
-    map.insert(
-        "generationSecondaryBrightness".into(),
-        json!(submit_input.secondary_brightness),
-    );
-    map.insert(
-        "generationSecondaryContrast".into(),
-        json!(submit_input.secondary_contrast),
-    );
-    map.insert(
-        "generationSecondarySaturation".into(),
-        json!(submit_input.secondary_saturation),
-    );
     map.insert("generationLoraName".into(), json!(submit_input.lora_name));
     map.insert("generationLoraStrength".into(), json!(submit_input.lora_strength));
     map.insert("generationLoraBypassed".into(), json!(submit_input.lora_bypassed));
     map.insert(
-        "generationSecondaryLoraName".into(),
-        json!(submit_input.secondary_lora_name.clone().unwrap_or_default()),
-    );
-    map.insert(
-        "generationSecondaryLoraStrength".into(),
-        json!(submit_input.secondary_lora_strength.unwrap_or(1.0)),
-    );
-    map.insert(
-        "generationSecondaryLoraBypassed".into(),
-        json!(submit_input.secondary_lora_bypassed.unwrap_or(true)),
-    );
-    map.insert(
         "generationStyleLoras".into(),
         json!(submit_input.style_loras.clone().unwrap_or_default()),
     );
-    map.insert("seedMode".into(), json!(submit_input.seed_mode));
-    map.insert("generationSeed".into(), json!(submit_input.seed));
     map.insert(
         "generationStrictPromptTags".into(),
         json!(submit_input.strict_prompt_tags.unwrap_or(true)),
     );
     map.insert("generationRefImageSize".into(), json!(submit_input.ref_image_size));
-    map.insert(
-        "generationColabSampler".into(),
-        json!(
-            submit_input
-                .colab_sampler
-                .clone()
-                .unwrap_or_else(|| COLAB_DEFAULT_SAMPLER.to_owned())
-        ),
+
+    if channel == "colab" {
+        map.insert(
+            "generationDiffusionModelName".into(),
+            json!(submit_input.diffusion_model_name),
+        );
+        map.insert(
+            "generationColabSampler".into(),
+            json!(
+                submit_input
+                    .colab_sampler
+                    .clone()
+                    .unwrap_or_else(|| COLAB_DEFAULT_SAMPLER.to_owned())
+            ),
+        );
+        if is_new_node {
+            map.insert(
+                "generationDiffusionModelOverride".into(),
+                json!(submit_input.diffusion_model_name),
+            );
+            map.insert(
+                "generationSecondaryResolution".into(),
+                json!(submit_input.secondary_resolution_megapixels),
+            );
+            map.insert(
+                "generationSecondarySchedulerSteps".into(),
+                json!(submit_input.secondary_scheduler_steps),
+            );
+            map.insert(
+                "generationPrimaryUpscaleFactor".into(),
+                json!(submit_input.primary_upscale_factor),
+            );
+            map.insert(
+                "generationSecondaryBrightness".into(),
+                json!(submit_input.secondary_brightness),
+            );
+            map.insert(
+                "generationSecondaryContrast".into(),
+                json!(submit_input.secondary_contrast),
+            );
+            map.insert(
+                "generationSecondarySaturation".into(),
+                json!(submit_input.secondary_saturation),
+            );
+            map.insert(
+                "generationSecondaryLoraName".into(),
+                json!(submit_input.secondary_lora_name.clone().unwrap_or_default()),
+            );
+            map.insert(
+                "generationSecondaryLoraStrength".into(),
+                json!(submit_input.secondary_lora_strength.unwrap_or(1.0)),
+            );
+            map.insert(
+                "generationSecondaryLoraBypassed".into(),
+                json!(submit_input.secondary_lora_bypassed.unwrap_or(true)),
+            );
+        }
+    } else {
+        map.insert(
+            "generationDiffusionModelName".into(),
+            json!(submit_input.diffusion_model_name),
+        );
+        map.insert(
+            "generationDiffusionModelOverride".into(),
+            json!(submit_input.diffusion_model_name),
+        );
+        map.insert(
+            "generationSecondaryResolution".into(),
+            json!(submit_input.secondary_resolution_megapixels),
+        );
+        map.insert(
+            "generationSecondarySchedulerSteps".into(),
+            json!(submit_input.secondary_scheduler_steps),
+        );
+        map.insert(
+            "generationPrimaryUpscaleFactor".into(),
+            json!(submit_input.primary_upscale_factor),
+        );
+        map.insert(
+            "generationSecondaryBrightness".into(),
+            json!(submit_input.secondary_brightness),
+        );
+        map.insert(
+            "generationSecondaryContrast".into(),
+            json!(submit_input.secondary_contrast),
+        );
+        map.insert(
+            "generationSecondarySaturation".into(),
+            json!(submit_input.secondary_saturation),
+        );
+        map.insert(
+            "generationSecondaryLoraName".into(),
+            json!(submit_input.secondary_lora_name.clone().unwrap_or_default()),
+        );
+        map.insert(
+            "generationSecondaryLoraStrength".into(),
+            json!(submit_input.secondary_lora_strength.unwrap_or(1.0)),
+        );
+        map.insert(
+            "generationSecondaryLoraBypassed".into(),
+            json!(submit_input.secondary_lora_bypassed.unwrap_or(true)),
+        );
+        if is_new_node {
+            map.insert(
+                "generationColabSampler".into(),
+                json!(
+                    submit_input
+                        .colab_sampler
+                        .clone()
+                        .unwrap_or_else(|| COLAB_DEFAULT_SAMPLER.to_owned())
+                ),
+            );
+        }
+    }
+
+    match preset_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => {
+            map.insert("generationPresetId".into(), json!(pid));
+        }
+        None => {
+            map.remove("generationPresetId");
+        }
+    }
+    match preset_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pname) => {
+            map.insert("generationPresetName".into(), json!(pname));
+        }
+        None => {
+            map.remove("generationPresetName");
+        }
+    }
+}
+
+fn build_generator_content(
+    submit_input: &ComfySubmitInput,
+    channel: &str,
+    mode: &str,
+    workflow_module_revision: &str,
+    preset_id: Option<&str>,
+    preset_name: Option<&str>,
+    external_cfg: Option<&ResolvedExternalConfig>,
+) -> Value {
+    let mut map = Map::new();
+    map.insert("provider".into(), json!(""));
+    map.insert("model".into(), json!(""));
+    map.insert("status".into(), json!("idle"));
+    apply_effective_config_to_generator_map(
+        &mut map,
+        submit_input,
+        channel,
+        mode,
+        workflow_module_revision,
+        preset_id,
+        preset_name,
+        external_cfg,
+        true,
     );
     map.insert("manualHeight".into(), json!(VIDEO_GENERATION_NODE_HEIGHT));
     map.insert("layoutTextInputCount".into(), json!(1));
-    if let Some(cfg) = external_cfg {
-        apply_external_fields_to_map(&mut map, cfg);
-    }
     Value::Object(map)
 }
 
@@ -3360,18 +3749,29 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
         (state.config.comfy_url.clone(), None, None)
     };
 
-    let resolved_preset = if external_provider.is_some() {
-        None
+    let requested_preset = input
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let (preset_collection, explicit_preset) = if external_provider.is_some() {
+        (None, None)
     } else {
-        let preset_collection = if channel == "colab" {
+        let collection = if channel == "colab" {
             load_colab_presets(&settings, colab_profile_id.as_deref().unwrap_or("dasiwa"))
         } else {
             load_local_presets(&settings)
         };
-        match resolve_preset_from_collection(&preset_collection, input.preset.as_deref()) {
-            Ok(found) => found,
-            Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
-        }
+        let explicit = if requested_preset.is_some() {
+            match resolve_preset_from_collection(&collection, requested_preset) {
+                Ok(found) => found,
+                Err(message) => return api_error(StatusCode::BAD_REQUEST, message),
+            }
+        } else {
+            None
+        };
+        (Some(collection), explicit)
     };
 
     let video_modules = if external_provider.is_some() {
@@ -3428,7 +3828,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
     if channel == "colab" {
         submit_input.colab_mode = true;
         submit_input.colab_profile = colab_profile_id.clone().unwrap_or_default();
-        submit_input.diffusion_model_name = colab_diffusion_model.unwrap_or_default();
+        submit_input.diffusion_model_name = colab_diffusion_model.clone().unwrap_or_default();
         submit_input.ss_password = state.config.colab_ss_password.clone();
         submit_input.secondary_sampling_enabled = false;
     }
@@ -3446,16 +3846,14 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
     let mut prompt_version_id = String::new();
     let mut prompt_version_label = String::new();
     let mut generator_node_id = String::new();
+    let mut existing_generator_node: Option<NodeRecord> = None;
+    let mut existing_gen_channel = String::new();
     let mut source_node_record: Option<NodeRecord> = None;
     let mut target_text_node: Option<NodeRecord> = None;
     let mut existing_active_text = String::new();
     let mut existing_active_info = String::new();
     let mut existing_active_title = String::new();
     let mut existing_active_ref_selection: Option<Value> = None;
-    let mut preset_name = resolved_preset
-        .as_ref()
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| "默认参数".to_owned());
 
     let mut collected_images: Vec<ResolvedMediaItem> = Vec::new();
     let mut collected_audios: Vec<ResolvedMediaItem> = Vec::new();
@@ -3544,6 +3942,15 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 .collect();
             if let Some(gen_node) = connected_generators.first() {
                 generator_node_id = gen_node.id.clone();
+                existing_generator_node = Some((*gen_node).clone());
+                existing_gen_channel = gen_node
+                    .content
+                    .get("generationChannel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local")
+                    .to_ascii_lowercase();
                 if explicit_module_id.is_none() {
                     explicit_module_id = gen_node
                         .content
@@ -3561,6 +3968,14 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                     generator_mode = mode.to_owned();
                 }
                 apply_node_content_to_submit(&gen_node.content, &channel, &mut submit_input);
+                if channel == "colab" {
+                    if let Some(ref model) = colab_diffusion_model {
+                        submit_input.diffusion_model_name = model.clone();
+                    }
+                    submit_input.primary_upscale_factor = 1.0;
+                    submit_input.primary_audio_steps = submit_input.primary_video_steps;
+                    submit_input.secondary_sampling_enabled = false;
+                }
                 node_ext_defaults = extract_external_node_defaults(&gen_node.content);
                 if detected_duration.is_none() {
                     detected_duration = gen_node
@@ -3619,6 +4034,15 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             }
         } else if src_node.kind == "video-generation" {
             generator_node_id = src_node.id.clone();
+            existing_generator_node = Some(src_node.clone());
+            existing_gen_channel = src_node
+                .content
+                .get("generationChannel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_ascii_lowercase();
             if explicit_module_id.is_none() {
                 explicit_module_id = src_node
                     .content
@@ -3636,6 +4060,14 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 generator_mode = mode.to_owned();
             }
             apply_node_content_to_submit(&src_node.content, &channel, &mut submit_input);
+            if channel == "colab" {
+                if let Some(ref model) = colab_diffusion_model {
+                    submit_input.diffusion_model_name = model.clone();
+                }
+                submit_input.primary_upscale_factor = 1.0;
+                submit_input.primary_audio_steps = submit_input.primary_video_steps;
+                submit_input.secondary_sampling_enabled = false;
+            }
             node_ext_defaults = extract_external_node_defaults(&src_node.content);
             detected_duration = src_node
                 .content
@@ -3744,6 +4176,8 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
 
     // Resolve workflow / preset / external provider config before mutating canvas nodes.
     let mut resolved_external_cfg: Option<ResolvedExternalConfig> = None;
+    let mut effective_preset_id: Option<String> = None;
+    let mut preset_name = String::new();
     let workflow_module_revision = if let Some(provider) = external_provider {
         let ext_cfg = match resolve_external_submit_config(
             &state,
@@ -3767,17 +4201,24 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
         resolved_external_cfg = Some(ext_cfg);
         String::new()
     } else {
-        // Apply preset (if explicitly specified, or in standalone mode, or when resolved as default).
-        if let Some(ref preset) = resolved_preset {
-            if input.preset.is_some() || generator_node_id.is_empty() {
-                apply_preset_to_submit(&preset.settings, &channel, &mut submit_input);
-                preset_name = preset.name.clone();
+        let collection = preset_collection.as_ref();
+        if let Some(ref preset) = explicit_preset {
+            apply_preset_to_submit(&preset.settings, &channel, &mut submit_input);
+            effective_preset_id = Some(preset.id.clone());
+            preset_name = preset.name.clone();
+        } else if existing_generator_node.is_none() || existing_gen_channel != channel {
+            if let Some(default_preset) =
+                collection.and_then(|c| resolve_preset_from_collection(c, None).ok().flatten())
+            {
+                apply_preset_to_submit(&default_preset.settings, &channel, &mut submit_input);
+                effective_preset_id = Some(default_preset.id);
+                preset_name = default_preset.name;
+            } else {
+                preset_name = "默认参数".to_owned();
             }
-        } else if input.preset.is_none() && !generator_node_id.is_empty() {
-            preset_name = "节点当前参数".to_owned();
         }
 
-        // Resolve local workflow module if channel == "local".
+        // Resolve local workflow module or Colab sampler before matching node-retained preset.
         let rev = if channel == "local" {
             submit_input.input_root_path = state.config.comfy_input_directory.clone();
             let chosen = explicit_module_id
@@ -3801,7 +4242,10 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             };
             submit_input.workflow_module_id = Some(module.manifest.id.clone());
             generator_mode = module.manifest.variant.clone();
-            if resolved_preset.is_none() && generator_node_id.is_empty() {
+            if explicit_preset.is_none()
+                && (existing_generator_node.is_none() || existing_gen_channel != channel)
+                && effective_preset_id.is_none()
+            {
                 let dm = module.manifest.defaults.diffusion_model_name.trim();
                 if !dm.is_empty() {
                     submit_input.diffusion_model_name = dm.to_owned();
@@ -3818,6 +4262,46 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             }
             colab_profile_id.clone().unwrap_or_default()
         };
+
+        // Case C: reusing existing generator node on same channel without explicit `preset`:
+        // preserve node parameters and derive preset identity from the actual effective config.
+        if explicit_preset.is_none() && existing_generator_node.is_some() && existing_gen_channel == channel {
+            if let Some(matched) =
+                collection.and_then(|c| find_matching_preset_in_collection(c, &submit_input, &channel))
+            {
+                effective_preset_id = Some(matched.id);
+                preset_name = matched.name;
+            } else if let Some(ref existing_gen) = existing_generator_node {
+                let stored_id = existing_gen
+                    .content
+                    .get("generationPresetId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let stored_name = existing_gen
+                    .content
+                    .get("generationPresetName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let id_missing_from_collection = stored_id
+                    .as_deref()
+                    .is_none_or(|id| collection.is_none_or(|c| !c.presets.iter().any(|p| p.id == id)));
+                if let Some(name) = stored_name.filter(|_| {
+                    collection.is_none_or(|c| c.presets.is_empty()) || id_missing_from_collection
+                }) {
+                    effective_preset_id = stored_id;
+                    preset_name = name;
+                } else {
+                    effective_preset_id = None;
+                    preset_name = "节点当前参数".to_owned();
+                }
+            } else {
+                preset_name = "节点当前参数".to_owned();
+            }
+        }
 
         // Apply per-request overrides.
         submit_input.prompt = prompt_text.clone();
@@ -3847,6 +4331,15 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             submit_input.secondary_sampling_enabled = false;
         }
         rev
+    };
+    let effective_preset_for_node_name: Option<String> = if resolved_external_cfg.is_some() {
+        None
+    } else if effective_preset_id.is_some()
+        || (preset_name != "默认参数" && preset_name != "节点当前参数")
+    {
+        Some(preset_name.clone())
+    } else {
+        None
     };
 
     // Validate physical paths for all media inputs before creating canvas nodes.
@@ -4069,6 +4562,67 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                         return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
                     }
                 }
+            } else if input.duration_seconds.is_some() {
+                let mut content_map = text_node.content.as_object().cloned().unwrap_or_default();
+                let mut versions: Vec<Value> = content_map
+                    .get("promptVersions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !versions.is_empty() {
+                    let active_id = content_map
+                        .get("activePromptVersionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let idx = versions
+                        .iter()
+                        .position(|v| v.get("id").and_then(Value::as_str) == Some(active_id.as_str()))
+                        .unwrap_or(versions.len() - 1);
+                    if let Some(obj) = versions[idx].as_object_mut() {
+                        let mut opts = obj
+                            .get("generationOptions")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        opts.insert(
+                            "durationSeconds".to_owned(),
+                            json!(submit_input.duration_seconds.round() as i64),
+                        );
+                        obj.insert("generationOptions".to_owned(), Value::Object(opts));
+                    }
+                    content_map.insert("promptVersions".to_owned(), Value::Array(versions));
+                    match state.core.database.update_node(UpdateNodeInput {
+                        id: text_node.id.clone(),
+                        title: None,
+                        content: Some(Value::Object(content_map)),
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        status: None,
+                    }) {
+                        Ok(updated) => {
+                            if let Some(existing) = canvas_snapshot
+                                .nodes
+                                .iter_mut()
+                                .find(|n| n.id == updated.id)
+                            {
+                                *existing = updated.clone();
+                            }
+                            if source_node_record
+                                .as_ref()
+                                .is_some_and(|n| n.id == updated.id)
+                            {
+                                source_node_record = Some(updated.clone());
+                            }
+                            let _ = state.handle.emit("canvas://node-updated", updated);
+                        }
+                        Err(error) => {
+                            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -4222,6 +4776,8 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             &channel,
             &generator_mode,
             &workflow_module_revision,
+            effective_preset_id.as_deref(),
+            effective_preset_for_node_name.as_deref(),
             resolved_external_cfg.as_ref(),
         );
         match state.core.database.create_node(CreateNodeInput {
@@ -4254,6 +4810,41 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                         let _ = state.handle.emit("canvas://edge-created", edge);
                     }
                 }
+            }
+            Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        }
+    } else if let Some(ref existing_gen) = existing_generator_node {
+        let mut content_map = existing_gen.content.as_object().cloned().unwrap_or_default();
+        apply_effective_config_to_generator_map(
+            &mut content_map,
+            &submit_input,
+            &channel,
+            &generator_mode,
+            &workflow_module_revision,
+            effective_preset_id.as_deref(),
+            effective_preset_for_node_name.as_deref(),
+            resolved_external_cfg.as_ref(),
+            false,
+        );
+        match state.core.database.update_node(UpdateNodeInput {
+            id: existing_gen.id.clone(),
+            title: None,
+            content: Some(Value::Object(content_map)),
+            x: None,
+            y: None,
+            width: None,
+            height: None,
+            status: None,
+        }) {
+            Ok(updated) => {
+                if let Some(existing) = canvas_snapshot
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.id == updated.id)
+                {
+                    *existing = updated.clone();
+                }
+                let _ = state.handle.emit("canvas://node-updated", updated);
             }
             Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         }
@@ -4302,6 +4893,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
         &prompt_node_title,
         &prompt_version_id,
         &prompt_version_label,
+        effective_preset_id.as_deref(),
         &preset_name,
         &submit_input,
         &workflow_module_revision,
@@ -4853,24 +5445,28 @@ mod tests {
 
     struct MockComfyState {
         prompt_calls: Arc<StdMutex<usize>>,
+        submitted_prompts: Arc<StdMutex<Vec<Value>>>,
         cancelled: Arc<StdMutex<Vec<String>>>,
         hold_history: Arc<AtomicBool>,
         video_bytes: Vec<u8>,
     }
 
-    async fn spawn_mock_comfy(
+    async fn spawn_mock_comfy_with_prompts(
         video_bytes: Vec<u8>,
     ) -> (
         String,
         Arc<StdMutex<usize>>,
+        Arc<StdMutex<Vec<Value>>>,
         Arc<StdMutex<Vec<String>>>,
         Arc<AtomicBool>,
     ) {
         let prompt_calls = Arc::new(StdMutex::new(0usize));
+        let submitted_prompts = Arc::new(StdMutex::new(Vec::<Value>::new()));
         let cancelled = Arc::new(StdMutex::new(Vec::<String>::new()));
         let hold_history = Arc::new(AtomicBool::new(false));
         let mock_state = Arc::new(MockComfyState {
             prompt_calls: prompt_calls.clone(),
+            submitted_prompts: submitted_prompts.clone(),
             cancelled: cancelled.clone(),
             hold_history: hold_history.clone(),
             video_bytes,
@@ -4884,7 +5480,8 @@ mod tests {
             )
             .route(
                 "/prompt",
-                axum_post(|State(s): State<Arc<MockComfyState>>, Json(_body): Json<Value>| async move {
+                axum_post(|State(s): State<Arc<MockComfyState>>, Json(body): Json<Value>| async move {
+                    s.submitted_prompts.lock().unwrap().push(body);
                     let mut count = s.prompt_calls.lock().unwrap();
                     *count += 1;
                     Json(json!({ "prompt_id": format!("mock-prompt-{}", *count) }))
@@ -4944,7 +5541,25 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{addr}"), prompt_calls, cancelled, hold_history)
+        (
+            format!("http://{addr}"),
+            prompt_calls,
+            submitted_prompts,
+            cancelled,
+            hold_history,
+        )
+    }
+
+    async fn spawn_mock_comfy(
+        video_bytes: Vec<u8>,
+    ) -> (
+        String,
+        Arc<StdMutex<usize>>,
+        Arc<StdMutex<Vec<String>>>,
+        Arc<AtomicBool>,
+    ) {
+        let (url, calls, _prompts, cancelled, hold) = spawn_mock_comfy_with_prompts(video_bytes).await;
+        (url, calls, cancelled, hold)
     }
 
     fn setup_test_env(comfy_url: &str) -> (PathBuf, WebState, Router) {
@@ -6149,6 +6764,487 @@ mod tests {
         let n5: NodeRecord = serde_json::from_value(r5["node"].clone()).unwrap();
         assert_eq!(n5.y, text1.y);
         assert!(n5.x + n5.width <= n2.x);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn node_mode_preserves_node_preset_when_omitted_and_syncs_explicit_overrides_to_node_and_comfy() {
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42mock-video-payload".to_vec();
+        let (comfy_url, _prompt_calls, submitted_prompts, _cancelled, _hold_history) =
+            spawn_mock_comfy_with_prompts(fake_mp4.clone()).await;
+        let (root, state, app) = setup_test_env(&comfy_url);
+        std::fs::write(
+            PathBuf::from(&state.config.comfy_output_directory).join("agent-test/mock_out.mp4"),
+            &fake_mp4,
+        )
+        .unwrap();
+
+        // Install two distinct local presets:
+        // Preset A ("b25-49原生672P动态电影感", 0.8MP / 5 steps) and default Preset B ("Cobijada快速预览(Pika)", 0.4MP / 4 steps).
+        let settings_path = state.core.data_dir.join("web-settings.json");
+        let mut settings_map: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        let two_presets = json!({
+            "presets": [
+                {
+                    "id": "preset-cinematic",
+                    "name": "b25-49原生672P动态电影感",
+                    "settings": {
+                        "primaryResolutionMegapixels": 0.8,
+                        "secondaryResolutionMegapixels": 0.7,
+                        "primaryUpscaleFactor": 1.0,
+                        "primaryVideoSteps": 5,
+                        "primaryAudioSteps": 5,
+                        "secondarySchedulerSteps": 4,
+                        "primaryBrightness": 1.0,
+                        "primaryContrast": 0.9,
+                        "primarySaturation": 0.9,
+                        "secondaryBrightness": 1.0,
+                        "secondaryContrast": 0.9,
+                        "secondarySaturation": 1.0,
+                        "diffusionModelName": r"MinimaxH3\minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+                        "loraName": r"MinimaxH3\电影感loraV1.0.safetensors",
+                        "loraStrength": 0.7,
+                        "loraBypassed": false,
+                        "styleLoras": []
+                    }
+                },
+                {
+                    "id": "preset-preview",
+                    "name": "Cobijada快速预览(Pika)",
+                    "settings": {
+                        "primaryResolutionMegapixels": 0.4,
+                        "secondaryResolutionMegapixels": 0.7,
+                        "primaryUpscaleFactor": 1.0,
+                        "primaryVideoSteps": 4,
+                        "primaryAudioSteps": 4,
+                        "secondarySchedulerSteps": 4,
+                        "primaryBrightness": 1.0,
+                        "primaryContrast": 0.8,
+                        "primarySaturation": 1.0,
+                        "secondaryBrightness": 1.0,
+                        "secondaryContrast": 0.9,
+                        "secondarySaturation": 1.0,
+                        "diffusionModelName": r"MinimaxH3\Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors",
+                        "loraName": r"MinimaxH3\pika_h3_flex_fl2va_comfy_bf16.safetensors",
+                        "loraStrength": 0.6,
+                        "loraBypassed": false,
+                        "styleLoras": []
+                    }
+                }
+            ],
+            "defaultPresetId": "preset-preview"
+        });
+        settings_map.insert(LOCAL_PRESETS_KEY.to_owned(), two_presets.to_string());
+        std::fs::write(&settings_path, serde_json::to_vec(&settings_map).unwrap()).unwrap();
+
+        let poll_job = |job_id: String| {
+            let app = app.clone();
+            async move {
+                let mut latest = Value::Null;
+                for _ in 0..80 {
+                    let (_, body) = read_json(
+                        app.clone()
+                            .oneshot(
+                                axum::http::Request::builder()
+                                    .method("GET")
+                                    .uri(format!("/v1/agent/jobs/{job_id}"))
+                                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap(),
+                    )
+                    .await;
+                    latest = body["job"].clone();
+                    if matches!(
+                        latest["status"].as_str(),
+                        Some("succeeded" | "failed" | "cancelled")
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                latest
+            }
+        };
+
+        // 1) Standalone job with Preset A (0.8MP / 5 steps / b25-49 / 7s / 16:9).
+        let (v1_status, v1_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "bugfix-v1",
+                                "createCanvas": { "name": "Preset Sync Canvas" },
+                                "mode": "standalone",
+                                "prompt": "Cinematic mountain shot",
+                                "preset": "b25-49原生672P动态电影感",
+                                "durationSeconds": 7,
+                                "aspectRatio": "16:9"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v1_status, StatusCode::ACCEPTED);
+        assert_eq!(v1_body["job"]["presetId"], "preset-cinematic");
+        assert_eq!(v1_body["job"]["presetName"], "b25-49原生672P动态电影感");
+        assert_eq!(v1_body["job"]["effectiveMegapixels"], 0.8);
+        assert_eq!(v1_body["job"]["effectiveSteps"], 5);
+        let canvas_id = v1_body["job"]["canvasId"].as_str().unwrap().to_owned();
+        let text_id = v1_body["job"]["promptNodeId"].as_str().unwrap().to_owned();
+        let gen_id = v1_body["job"]["generatorNodeId"].as_str().unwrap().to_owned();
+        let v1_final = poll_job(v1_body["job"]["jobId"].as_str().unwrap().to_owned()).await;
+        assert_eq!(v1_final["status"], "succeeded", "v1_final={v1_final}");
+
+        // 2) Scenario 1: mode="node" omitting `preset` must preserve Preset A on BOTH job response and ComfyUI /prompt!
+        let (v2_status, v2_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "bugfix-v2",
+                                "canvasId": canvas_id,
+                                "mode": "node",
+                                "sourceNodeId": text_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v2_status, StatusCode::ACCEPTED);
+        assert_eq!(v2_body["job"]["presetId"], "preset-cinematic");
+        assert_eq!(v2_body["job"]["presetName"], "b25-49原生672P动态电影感");
+        assert_eq!(v2_body["job"]["effectiveMegapixels"], 0.8);
+        assert_eq!(v2_body["job"]["effectiveSteps"], 5);
+        assert_eq!(v2_body["job"]["durationSeconds"], 7.0);
+        let v2_job_id = v2_body["job"]["jobId"].as_str().unwrap().to_owned();
+        let v2_final = poll_job(v2_job_id).await;
+        assert_eq!(v2_final["status"], "succeeded", "v2_final={v2_final}");
+        assert_eq!(v2_final["presetName"], "b25-49原生672P动态电影感");
+        assert_eq!(v2_final["presetId"], "preset-cinematic");
+
+        {
+            let prompts = submitted_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let p2 = &prompts[1]["prompt"];
+            assert_eq!(p2["115"]["inputs"]["megapixels"], json!(0.8));
+            assert_eq!(p2["124"]["inputs"]["steps"], json!(5));
+            assert!(p2["127"]["inputs"]["unet_name"]
+                .as_str()
+                .unwrap()
+                .contains("b25-49-int8"));
+        }
+
+        // Verify GET /nodes?kind=video-generation reports presetId, presetName, durationSeconds, aspectRatio.
+        let (nodes_status, nodes_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{canvas_id}/nodes?kind=video-generation"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(nodes_status, StatusCode::OK);
+        assert_eq!(nodes_body["nodes"][0]["id"], gen_id);
+        assert_eq!(nodes_body["nodes"][0]["presetId"], "preset-cinematic");
+        assert_eq!(nodes_body["nodes"][0]["presetName"], "b25-49原生672P动态电影感");
+        assert_eq!(nodes_body["nodes"][0]["durationSeconds"], 7.0);
+        assert_eq!(nodes_body["nodes"][0]["aspectRatio"], "16:9");
+
+        // Legacy node compatibility: remove generationPresetId / generationPresetName in DB,
+        // verify GET /nodes and mode="node" without preset still infer Preset A accurately.
+        {
+            let loaded = state.core.database.load_project(&canvas_id).unwrap();
+            let gen_node = loaded.nodes.iter().find(|n| n.id == gen_id).unwrap();
+            let mut stripped = gen_node.content.as_object().cloned().unwrap();
+            stripped.remove("generationPresetId");
+            stripped.remove("generationPresetName");
+            state
+                .core
+                .database
+                .update_node(UpdateNodeInput {
+                    id: gen_id.clone(),
+                    title: None,
+                    content: Some(Value::Object(stripped)),
+                    x: None,
+                    y: None,
+                    width: None,
+                    height: None,
+                    status: None,
+                })
+                .unwrap();
+        }
+        let (_, legacy_nodes_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{canvas_id}/nodes?kind=video-generation"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(legacy_nodes_body["nodes"][0]["presetId"], "preset-cinematic");
+        assert_eq!(legacy_nodes_body["nodes"][0]["presetName"], "b25-49原生672P动态电影感");
+
+        // 3) Scenario 2: mode="node" explicitly passing Preset B + durationSeconds=9 + aspectRatio="9:16".
+        let (v5_status, v5_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "bugfix-v5",
+                                "canvasId": canvas_id,
+                                "mode": "node",
+                                "sourceNodeId": text_id,
+                                "preset": "Cobijada快速预览(Pika)",
+                                "durationSeconds": 9,
+                                "aspectRatio": "9:16"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v5_status, StatusCode::ACCEPTED);
+        assert_eq!(v5_body["job"]["presetId"], "preset-preview");
+        assert_eq!(v5_body["job"]["presetName"], "Cobijada快速预览(Pika)");
+        assert_eq!(v5_body["job"]["effectiveMegapixels"], 0.4);
+        assert_eq!(v5_body["job"]["effectiveSteps"], 4);
+        assert_eq!(v5_body["job"]["durationSeconds"], 9.0);
+        assert_eq!(v5_body["job"]["aspectRatio"], "9:16");
+        let v5_final = poll_job(v5_body["job"]["jobId"].as_str().unwrap().to_owned()).await;
+        assert_eq!(v5_final["status"], "succeeded", "v5_final={v5_final}");
+
+        {
+            let prompts = submitted_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 3);
+            let p5 = &prompts[2]["prompt"];
+            assert_eq!(p5["115"]["inputs"]["megapixels"], json!(0.4));
+            assert_eq!(p5["124"]["inputs"]["steps"], json!(4));
+            assert_eq!(p5["132"]["inputs"]["value"], json!(9.0));
+            assert!(p5["127"]["inputs"]["unet_name"]
+                .as_str()
+                .unwrap()
+                .contains("Cobijada_H3_Hybrid_Uncensored"));
+        }
+
+        // Verify GET /nodes?kind=video-generation reflects updated durationSeconds=9, aspectRatio="9:16", and Preset B.
+        let (nodes2_status, nodes2_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{canvas_id}/nodes?kind=video-generation"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(nodes2_status, StatusCode::OK);
+        assert_eq!(nodes2_body["nodes"][0]["durationSeconds"], 9.0);
+        assert_eq!(nodes2_body["nodes"][0]["aspectRatio"], "9:16");
+        assert_eq!(nodes2_body["nodes"][0]["presetId"], "preset-preview");
+        assert_eq!(nodes2_body["nodes"][0]["presetName"], "Cobijada快速预览(Pika)");
+
+        // 4) Subsequent mode="node" omitting `preset` now preserves Preset B & 9s!
+        let (v6_status, v6_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "bugfix-v6",
+                                "canvasId": canvas_id,
+                                "mode": "node",
+                                "sourceNodeId": text_id
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v6_status, StatusCode::ACCEPTED);
+        assert_eq!(v6_body["job"]["presetId"], "preset-preview");
+        assert_eq!(v6_body["job"]["presetName"], "Cobijada快速预览(Pika)");
+        assert_eq!(v6_body["job"]["effectiveMegapixels"], 0.4);
+        assert_eq!(v6_body["job"]["effectiveSteps"], 4);
+        assert_eq!(v6_body["job"]["durationSeconds"], 9.0);
+        let v6_final = poll_job(v6_body["job"]["jobId"].as_str().unwrap().to_owned()).await;
+        assert_eq!(v6_final["status"], "succeeded", "v6_final={v6_final}");
+
+        // 5) Scenario 3: external provider node summary returns null presetId/presetName and job_response_json preserves external contract.
+        let ext_gen = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas_id.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "外部渠道视频生成".to_owned(),
+                content: json!({
+                    "generationChannel": "jimeng-cn",
+                    "externalProvider": "jimeng-cn",
+                    "externalModelId": "seedance_2.5",
+                    "externalResolution": "720p",
+                    "externalMode": "fast",
+                    "externalEnableSound": true,
+                    "generationAspectRatio": "16:9",
+                    "generationDuration": 5.0
+                }),
+                source: Some("agent".to_owned()),
+                request_id: Some("ext-gen-node-1".to_owned()),
+                x: Some(1200.0),
+                y: Some(80.0),
+                width: Some(460.0),
+                height: Some(840.0),
+            })
+            .unwrap()
+            .node;
+        let (_, ext_nodes_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{canvas_id}/nodes?kind=video-generation"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let ext_summary = ext_nodes_body["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == ext_gen.id)
+            .unwrap();
+        assert_eq!(ext_summary["presetId"], Value::Null);
+        assert_eq!(ext_summary["presetName"], Value::Null);
+        assert_eq!(ext_summary["generationChannel"], "jimeng-cn");
+
+        // External job submission without `preset` does not fail on ComfyUI preset lookup.
+        let dummy_bin_dir = root.join("tools").join("jimeng-cn");
+        std::fs::create_dir_all(&dummy_bin_dir).unwrap();
+        let dummy_exe = dummy_bin_dir.join(if cfg!(windows) {
+            "dreamina-canvas.exe"
+        } else {
+            "dreamina-canvas"
+        });
+        std::fs::write(&dummy_exe, b"").unwrap();
+        let (ext_sub_status, ext_sub_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "ext-no-preset-req",
+                                "canvasId": canvas_id,
+                                "channel": "jimeng-cn",
+                                "mode": "node",
+                                "sourceNodeId": ext_gen.id,
+                                "prompt": "External channel prompt without preset"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_ne!(
+            ext_sub_status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "body={ext_sub_body}"
+        );
+        let ext_sample_job = AgentJobRecord {
+            id: "job:ext-sample".to_owned(),
+            request_id: "req:ext-sample".to_owned(),
+            canvas_id: canvas_id.clone(),
+            kind: "external-video".to_owned(),
+            channel: "jimeng-cn".to_owned(),
+            entry_mode: "node".to_owned(),
+            preset_name: "即梦 CN · Seedance 2.5".to_owned(),
+            status: "running".to_owned(),
+            client_id: "c-ext".to_owned(),
+            prompt_id: Some("ext-id".to_owned()),
+            source_node_id: Some(ext_gen.id),
+            generator_node_id: None,
+            placeholder_node_id: None,
+            output_node_ids: Vec::new(),
+            outputs: Vec::new(),
+            snapshot: json!({
+                "externalJobId": "ext-id",
+                "externalProvider": "jimeng-cn",
+                "durationSeconds": 5.0,
+                "aspectRatio": "16:9",
+            }),
+            seed: None,
+            execution_elapsed_seconds: None,
+            error: None,
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+        };
+        let ext_json = job_response_json(&ext_sample_job);
+        assert!(ext_json.get("effectiveMegapixels").is_none());
+        assert_eq!(ext_json["externalProvider"], "jimeng-cn");
+        assert_eq!(ext_json["presetName"], "即梦 CN · Seedance 2.5");
 
         let _ = std::fs::remove_dir_all(root);
     }
