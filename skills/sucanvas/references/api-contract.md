@@ -8,6 +8,7 @@ All endpoints require `Authorization: Bearer <token>` (from SuCanvas Web `data/w
 `GET /v1/agent/capabilities`
 
 Returns:
+- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true }` (use for capability detection before invoking canvas mutation commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured }`
 - `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, samplerOptions, error }`
@@ -28,7 +29,7 @@ Returns:
 
 Returns `{ ok, canvas, nodes, edges }`:
 - `text` nodes include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `versionCount`, `generationOptions`, `referenceSelection`.
-- `video-generation` nodes include `workflowModuleId`, `generationMode`, `generationChannel`, `aspectRatio`, `durationSeconds`, `incomingNodeIds`.
+- `video-generation` nodes include `workflowModuleId`, `generationMode`, `generationChannel`, `presetId`, `presetName`, `aspectRatio`, `durationSeconds`, `incomingNodeIds` (ordered by `edges.created_at ASC`).
 - Media nodes (`image`, `audio`, `video`, `generated-video`) include `originalName`, `assetPath`, `videoUrl`.
 
 ### 4. Upload reference assets
@@ -54,12 +55,49 @@ Key fields:
   - `promptVersionAction` (used in `mode: "node"`, default `"append"`): `"append"` automatically appends `v2`/`v3` in the target `text` node's `promptVersions` and activates it when `prompt`/`information` changes; `"overwrite"` updates the active version in place; `"none"` keeps `promptVersions` unchanged.
 - Channel & options:
   - `channel`: `"local"` (default), `"colab"`, `"jimeng-cn"`, `"dreamina-jp"`, `"libtv"`, or `"lovart"`.
-  - For H3 (`local` / `colab`): `preset` (exact name or ID from `capabilities`), `durationSeconds` (2..15), `aspectRatio` (`16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`, `1:1`), `seedMode` (`random`|`fixed`), `seed`, `refImageSize` (`match`|`max`), `workflowModuleId`, `colabSampler`, `secondarySamplingEnabled`.
+  - For H3 (`local` / `colab`): `preset` (exact name or ID from `capabilities`; default to the `isDefault: true` preset unless explicitly overridden). Note: in `mode: "node"`, always send `preset` explicitly when switching presets (`sucanvas.py submit` auto-populates the local default preset unless `--keep-node-preset` is passed); also note a known server edge case where stale generator-node parameters may take precedence in ComfyUI even when `job.presetName` reports otherwise — verify downloaded MP4s with `ffprobe` (`sucanvas.py download` checks this automatically). Supported options: `durationSeconds` (2..15), `aspectRatio` (`16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`, `1:1`), `seedMode` (`random`|`fixed`), `seed`, `refImageSize` (`match`|`max`), `workflowModuleId`, `colabSampler`, `secondarySamplingEnabled`.
   - For external platforms (`jimeng-cn` / `dreamina-jp` / `libtv` / `lovart`): `preset` is not required; optional `modelId` (from `externalProviders[].models[].id`), `resolution`, `externalMode` (e.g. `auto`, `t2v`, `first_last_frame`, `m2v`, `text2video`, `singleImage2video`, `frames2video`, `image2video`, `mixed2video`), `enableSound` (`true`/`false`, default `true`), `durationSeconds` (clamped to model bounds, e.g. 4..15 or 4..30), `aspectRatio`. Prompt length & media counts are validated upfront before mutating canvas nodes, and credits/quotes are auto-confirmed on the server.
 
 Returns `202 Accepted` immediately with `{ ok, canvasCreated, deduplicated, job }` (including `promptNodeId`, `promptVersionId`, `promptVersionLabel`, `generatorNodeId`, `placeholderNodeId`; plus `externalJobId`, `externalProvider`, `externalProviderLabel`, `externalModelId`, `externalModelLabel`, `stageMessage`, `costCredits`, `quoteSummary` for external channels). The server creates placeholder canvas nodes immediately, runs ComfyUI or the external provider CLI in the background, and automatically updates the canvas placeholder into playable `generated-video` nodes + SSE events even if the caller disconnects.
 
 ### 6. Poll, cancel, and download outputs
-- `GET /v1/agent/jobs/{jobId}`: returns `{ ok, job }` (`status`: `queued` | `running` | `succeeded` | `failed` | `cancelled`; external jobs also report live `stageMessage` and `costCredits`). Reconciles orphaned jobs automatically.
+- `GET /v1/agent/jobs/{jobId}`: returns `{ ok, job }` (`status`: `queued` | `running` | `succeeded` | `failed` | `cancelled`; external jobs also report live `stageMessage` and `costCredits`; ComfyUI jobs also include `presetId`, `presetName`, `durationSeconds`, `aspectRatio`, `effectiveMegapixels`, `effectiveSteps`, `effectiveDiffusionModel`). Reconciles orphaned jobs automatically.
 - `POST /v1/agent/jobs/{jobId}/cancel`: cancels the ComfyUI prompt or external provider job and marks the canvas placeholder `cancelled`.
 - `GET /v1/agent/jobs/{jobId}/outputs/{index}`: streams the generated video file with `Content-Disposition`.
+
+### 7. Replace media asset in place
+`PUT /v1/agent/canvases/{canvasId}/nodes/{nodeId}/asset` (also accepts `POST`) (`multipart/form-data`)
+- `file` (required): replacement media file matching the existing node's kind (`image`, `audio`, or `video`; mismatched kinds return `400`).
+- `title` (optional): updates node title when non-empty.
+- Preserves `node.id`, canvas `(x, y)` coordinates, and all incoming/outgoing `edges` & order 100%, clears stale preview/thumbnail metadata, touches `canvas.updatedAt`, and broadcasts `canvas://node-updated`.
+- Returns `200 OK` `{ ok, node, assetRef, previousAssetPath, affectedTargetNodeIds }`.
+
+### 8. Replace node & rebind outgoing edges atomically
+`POST /v1/agent/canvases/{canvasId}/nodes/{nodeId}/replace`
+- Body: `{ "targetNodeId": "node:...", "deleteOld": false, "preservePosition": false, "force": false }`
+- Rebinds all outgoing edges from `{nodeId}` to `targetNodeId` in place (`UPDATE edges SET source_node_id`), strictly preserving original `created_at` slot ordering (deduplicating against already-existing edges while keeping the earlier slot), migrates hidden node references (`text.referenceSelection`, `promptVersions[].referenceSelection`, `promptVersions[].derivedFrom`, `mediaInputOrder`, `textInputOrder`, `activeTextInputId`, `frameRoles`, `sourceGeneratorId`), optionally moves `targetNodeId` to the old `(x, y)` coordinates, and optionally deletes `{nodeId}`.
+- Active-job protection: when `deleteOld=true` and `force=false`, returns `409 Conflict` with `{ error, blockingJobIds }` if `{nodeId}` is referenced by `queued` or `running` jobs/placeholders.
+- Emits `canvas://edge-deleted`, `canvas://edge-updated`, `canvas://node-updated`, and `canvas://node-deleted`.
+- Returns `200 OK` `{ ok, replacedNodeId, targetNodeId, updatedEdgeIds, deletedEdgeIds, affectedTargetNodeIds, updatedReferenceNodeIds, deletedOld }`.
+
+### 9. Delete node & clean dangling references
+`DELETE /v1/agent/canvases/{canvasId}/nodes/{nodeId}?force=false`
+- Cascades incident edges, strips dangling node references from `referenceSelection` / `mediaInputOrder` / `textInputOrder` / `activeTextInputId` / `frameRoles`, touches `canvas.updatedAt`, and broadcasts `canvas://edge-deleted`, `canvas://node-updated`, and `canvas://node-deleted`.
+- Returns `409 Conflict` with `blockingJobIds` if referenced by active `queued`/`running` jobs unless `force=true`. Rejects deleting `folder` nodes (`400`).
+- Returns `200 OK` `{ ok, deletedNodeId, deletedEdgeIds }`.
+
+### 10. Update node metadata / coordinates
+`PATCH /v1/agent/canvases/{canvasId}/nodes/{nodeId}`
+- Body (optional fields): `{ "title": "...", "x": 120, "y": 3040 }`
+- Touches `canvas.updatedAt`, broadcasts `canvas://node-updated`, and returns `200 OK` `{ ok, node }`.
+
+### 11. Edge mutations & ordered generation inputs
+- `POST /v1/agent/canvases/{canvasId}/edges`
+  - Body: `{ "sourceNodeId": "node:...", "targetNodeId": "node:...", "kind": "input", "metadata": {} }`
+  - Rejects cross-canvas (`400`/`404`) and self-loop (`400`) edges; idempotent on duplicates (`200 OK` `{ ok, created: false, edge }`, vs `201 Created` when newly created). Emits `canvas://edge-created` (+ `canvas://node-updated` if target input order synced).
+- `DELETE /v1/agent/canvases/{canvasId}/edges/{edgeId}`
+  - Deletes the edge (`404` if not in `canvasId`, `409` if protected generation output edge), updates `canvas.updatedAt` & target input order, emits `canvas://edge-deleted` (+ `canvas://node-updated`), returns `200 OK` `{ ok, deletedEdgeId }`.
+- `PUT /v1/agent/canvases/{canvasId}/nodes/{nodeId}/inputs`
+  - Body: `{ "inputNodeIds": ["node:img1", "node:img2"], "preserveTextInputs": true }`
+  - Replaces incoming `input` edges in exact requested order (preserving connected `text` edges when `preserveTextInputs: true`), updates `mediaInputOrder` (and `frameRoles` cleanup), touches `canvas.updatedAt`, emits `canvas://edge-deleted`, `canvas://edge-created`, and `canvas://node-updated`.
+  - Returns `200 OK` `{ ok, nodeId, inputNodeIds, incomingNodeIds, deletedEdgeIds, edges }`.

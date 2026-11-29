@@ -26,6 +26,7 @@ class MockState:
         self.last_submit: dict = {}
         self.last_upload_filename = ""
         self.last_upload_anchor = ""
+        self.requests: list[tuple[str, str, dict | str]] = []
         self.poll_counts: dict[str, int] = {}
         self.finish_after_polls = 2
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42cli-test-video"
@@ -162,6 +163,52 @@ def make_handler(state: MockState):
                 )
             elif self.path == "/v1/agent/jobs/job%3A1/cancel":
                 self._send_json(200, {"ok": True, "job": {"jobId": "job:1", "status": "cancelled"}})
+            elif self.path == "/v1/agent/canvases/canvas%3A1/nodes/node%3Aold/replace":
+                data = json.loads(body.decode("utf-8"))
+                state.requests.append(("POST", self.path, data))
+                self._send_json(200, {"ok": True, "replacedNodeId": "node:old", "targetNodeId": data["targetNodeId"], "deletedOld": data["deleteOld"]})
+            elif self.path == "/v1/agent/canvases/canvas%3A1/edges":
+                data = json.loads(body.decode("utf-8"))
+                state.requests.append(("POST", self.path, data))
+                self._send_json(201, {"ok": True, "created": True, "edge": {"id": "edge:1", **data}})
+            else:
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_PUT(self) -> None:
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if self.path == "/v1/agent/canvases/canvas%3A1/nodes/node%3Aold/asset":
+                state.requests.append(("PUT", self.path, "multipart"))
+                self._send_json(200, {"ok": True, "node": {"id": "node:old"}, "previousAssetPath": "sucanvas-input://old.png"})
+            elif self.path == "/v1/agent/canvases/canvas%3A1/nodes/node%3Agen1/inputs":
+                data = json.loads(body.decode("utf-8"))
+                state.requests.append(("PUT", self.path, data))
+                self._send_json(200, {"ok": True, "nodeId": "node:gen1", "incomingNodeIds": data["inputNodeIds"]})
+            else:
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_PATCH(self) -> None:
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/v1/agent/canvases/canvas%3A1/nodes/node%3Aold":
+                state.requests.append(("PATCH", self.path, data))
+                self._send_json(200, {"ok": True, "node": {"id": "node:old", **data}})
+            else:
+                self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
+            if self.path.startswith("/v1/agent/canvases/canvas%3A1/nodes/node%3Aold"):
+                state.requests.append(("DELETE", self.path, {}))
+                self._send_json(200, {"ok": True, "deletedNodeId": "node:old", "deletedEdgeIds": ["edge:1"]})
+            elif self.path == "/v1/agent/canvases/canvas%3A1/edges/edge%3A1":
+                state.requests.append(("DELETE", self.path, {}))
+                self._send_json(200, {"ok": True, "deletedEdgeId": "edge:1"})
             else:
                 self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -537,6 +584,77 @@ class TestSucanvasCli(unittest.TestCase):
             self.assertIn("node:", res.stderr)
             self.assertIn("--create-node", res.stderr)
         self.assertEqual(self.state.submit_calls, 0)
+
+    def test_canvas_node_and_edge_maintenance_subcommands(self) -> None:
+        run_cli(
+            [
+                "config",
+                "init",
+                "--base-url",
+                self.base_url,
+                "--token",
+                self.state.token,
+                "--download-dir",
+                str(self.dl_dir),
+            ],
+            self.env,
+        )
+        img_file = self.root / "ref_v2.png"
+        img_file.write_bytes(b"PNGV2")
+
+        r1 = run_cli(
+            ["replace-asset", "--canvas-id", "canvas:1", "--node-id", "node:old", "--file", str(img_file), "--title", "V2"],
+            self.env,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        r2 = run_cli(
+            [
+                "replace-node",
+                "--canvas-id",
+                "canvas:1",
+                "--node-id",
+                "node:old",
+                "--target-node-id",
+                "node:new",
+                "--delete-old",
+                "--preserve-position",
+            ],
+            self.env,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout)["targetNodeId"], "node:new")
+
+        r3 = run_cli(
+            ["update-node", "--canvas-id", "canvas:1", "--node-id", "node:old", "--title", "Moved", "--x", "120", "--y", "300"],
+            self.env,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+
+        r4 = run_cli(
+            ["connect", "--canvas-id", "canvas:1", "--source", "node:new", "--target", "node:gen1"],
+            self.env,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+
+        r5 = run_cli(
+            ["set-inputs", "--canvas-id", "canvas:1", "--node-id", "node:gen1", "--input", "node:new", "--input", "node:keep"],
+            self.env,
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        self.assertEqual(json.loads(r5.stdout)["incomingNodeIds"], ["node:new", "node:keep"])
+
+        r6 = run_cli(
+            ["disconnect", "--canvas-id", "canvas:1", "--edge-id", "edge:1"],
+            self.env,
+        )
+        self.assertEqual(r6.returncode, 0, r6.stderr)
+
+        r7 = run_cli(
+            ["delete-node", "--canvas-id", "canvas:1", "--node-id", "node:old", "--force"],
+            self.env,
+        )
+        self.assertEqual(r7.returncode, 0, r7.stderr)
 
 
 if __name__ == "__main__":

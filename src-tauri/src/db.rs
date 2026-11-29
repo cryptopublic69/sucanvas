@@ -52,6 +52,32 @@ pub enum CanvasError {
 
 pub type CanvasResult<T> = Result<T, CanvasError>;
 
+#[derive(Clone, Debug)]
+pub struct ReplaceCanvasNodeResult {
+    pub updated_edges: Vec<EdgeRecord>,
+    pub deleted_edge_ids: Vec<String>,
+    pub affected_target_node_ids: Vec<String>,
+    pub updated_nodes: Vec<NodeRecord>,
+    pub updated_reference_node_ids: Vec<String>,
+    pub deleted_old: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeleteCanvasNodeResult {
+    pub deleted_node_id: String,
+    pub deleted_edge_ids: Vec<String>,
+    pub updated_nodes: Vec<NodeRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SetNodeInputsResult {
+    pub updated_node: NodeRecord,
+    pub deleted_edge_ids: Vec<String>,
+    pub created_edges: Vec<EdgeRecord>,
+    pub incoming_edges: Vec<EdgeRecord>,
+    pub incoming_node_ids: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
@@ -3477,6 +3503,719 @@ impl Database {
         touch_canvas(&connection, &edge.canvas_id)?;
         Ok(())
     }
+
+    pub fn get_node_in_canvas(
+        &self,
+        canvas_id: &str,
+        node_id: &str,
+    ) -> CanvasResult<Option<NodeRecord>> {
+        let connection = self.lock()?;
+        let Some(node) = get_node_by_id(&connection, node_id)? else {
+            return Ok(None);
+        };
+        Ok((node.canvas_id == canvas_id).then_some(node))
+    }
+
+    pub fn get_edge_in_canvas(
+        &self,
+        canvas_id: &str,
+        edge_id: &str,
+    ) -> CanvasResult<Option<EdgeRecord>> {
+        let connection = self.lock()?;
+        let edge = connection
+            .query_row(
+                "SELECT id, canvas_id, source_node_id, target_node_id, kind,
+                        metadata_json, created_at
+                 FROM edges WHERE id = ?1 AND canvas_id = ?2",
+                params![edge_id, canvas_id],
+                edge_from_row,
+            )
+            .optional()?;
+        Ok(edge)
+    }
+
+    pub fn replace_canvas_node(
+        &self,
+        canvas_id: &str,
+        old_node_id: &str,
+        target_node_id: &str,
+        delete_old: bool,
+        preserve_position: bool,
+    ) -> CanvasResult<ReplaceCanvasNodeResult> {
+        if old_node_id.trim().is_empty() || target_node_id.trim().is_empty() {
+            return Err(CanvasError::Validation(
+                "nodeId and targetNodeId are required".to_owned(),
+            ));
+        }
+        if old_node_id == target_node_id {
+            return Err(CanvasError::Validation(
+                "targetNodeId cannot be the same as nodeId".to_owned(),
+            ));
+        }
+
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_canvas_exists(&transaction, canvas_id)?;
+        let old_node = get_node_by_id(&transaction, old_node_id)?
+            .filter(|n| n.canvas_id == canvas_id)
+            .ok_or_else(|| CanvasError::NotFound(format!("node not found: {old_node_id}")))?;
+        let mut target_node = get_node_by_id(&transaction, target_node_id)?
+            .filter(|n| n.canvas_id == canvas_id)
+            .ok_or_else(|| {
+                CanvasError::NotFound(format!("target node not found: {target_node_id}"))
+            })?;
+        if delete_old && old_node.kind == "folder" {
+            return Err(CanvasError::Validation(
+                "folder nodes cannot be deleted with ordinary node deletion".to_owned(),
+            ));
+        }
+
+        let mut out_stmt = transaction.prepare(
+            "SELECT id, canvas_id, source_node_id, target_node_id, kind,
+                    metadata_json, created_at
+             FROM edges
+             WHERE canvas_id = ?1 AND source_node_id = ?2
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let outgoing_edges = out_stmt
+            .query_map(params![canvas_id, old_node_id], edge_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(out_stmt);
+
+        let mut updated_edges = Vec::new();
+        let mut deleted_edge_ids = Vec::new();
+        let mut affected_target_node_ids = Vec::new();
+        let mut seen_deleted = BTreeSet::new();
+        let mut seen_affected = BTreeSet::new();
+
+        for mut edge in outgoing_edges {
+            if seen_affected.insert(edge.target_node_id.clone()) {
+                affected_target_node_ids.push(edge.target_node_id.clone());
+            }
+            if edge.target_node_id == target_node_id {
+                transaction.execute("DELETE FROM edges WHERE id = ?1", [&edge.id])?;
+                if seen_deleted.insert(edge.id.clone()) {
+                    deleted_edge_ids.push(edge.id);
+                }
+                continue;
+            }
+
+            let existing_dup = transaction
+                .query_row(
+                    "SELECT id, canvas_id, source_node_id, target_node_id, kind,
+                            metadata_json, created_at
+                     FROM edges
+                     WHERE canvas_id = ?1 AND source_node_id = ?2
+                       AND target_node_id = ?3 AND kind = ?4",
+                    params![canvas_id, target_node_id, edge.target_node_id, edge.kind],
+                    edge_from_row,
+                )
+                .optional()?;
+
+            if let Some(dup) = existing_dup {
+                if edge.created_at < dup.created_at {
+                    transaction.execute("DELETE FROM edges WHERE id = ?1", [&dup.id])?;
+                    if seen_deleted.insert(dup.id.clone()) {
+                        deleted_edge_ids.push(dup.id);
+                    }
+                    transaction.execute(
+                        "UPDATE edges SET source_node_id = ?2 WHERE id = ?1",
+                        params![edge.id, target_node_id],
+                    )?;
+                    edge.source_node_id = target_node_id.to_owned();
+                    updated_edges.push(edge);
+                } else {
+                    transaction.execute("DELETE FROM edges WHERE id = ?1", [&edge.id])?;
+                    if seen_deleted.insert(edge.id.clone()) {
+                        deleted_edge_ids.push(edge.id);
+                    }
+                }
+                continue;
+            }
+
+            if target_node.kind == "text" {
+                let target_is_video = get_node_by_id(&transaction, &edge.target_node_id)?
+                    .is_some_and(|n| n.kind == "video-generation");
+                if target_is_video {
+                    let has_other_video_target: bool = transaction.query_row(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM edges JOIN nodes ON nodes.id = edges.target_node_id
+                           WHERE edges.source_node_id = ?1 AND edges.target_node_id != ?2
+                             AND nodes.kind = 'video-generation'
+                         )",
+                        params![target_node_id, edge.target_node_id],
+                        |row| row.get(0),
+                    )?;
+                    if has_other_video_target {
+                        return Err(CanvasError::Validation(
+                            "一个文本或内容迭代节点只能连接一个视频生成或智能视频生成节点".to_owned(),
+                        ));
+                    }
+                }
+            }
+
+            transaction.execute(
+                "UPDATE edges SET source_node_id = ?2 WHERE id = ?1",
+                params![edge.id, target_node_id],
+            )?;
+            edge.source_node_id = target_node_id.to_owned();
+            updated_edges.push(edge);
+        }
+
+        let mut updated_nodes = Vec::new();
+        let mut updated_reference_node_ids = Vec::new();
+
+        if preserve_position
+            && ((target_node.x - old_node.x).abs() > f64::EPSILON
+                || (target_node.y - old_node.y).abs() > f64::EPSILON)
+        {
+            target_node.x = old_node.x;
+            target_node.y = old_node.y;
+            let _ = rewrite_node_hidden_refs(&mut target_node, old_node_id, Some(target_node_id));
+            validate_node(&target_node)?;
+            target_node.updated_at = now();
+            write_node_update(&transaction, &target_node)?;
+            updated_nodes.push(target_node.clone());
+        } else if rewrite_node_hidden_refs(&mut target_node, old_node_id, Some(target_node_id)) {
+            validate_node(&target_node)?;
+            target_node.updated_at = now();
+            write_node_update(&transaction, &target_node)?;
+            updated_nodes.push(target_node.clone());
+            updated_reference_node_ids.push(target_node.id.clone());
+        }
+
+        let mut nodes_stmt = transaction.prepare(
+            "SELECT id, canvas_id, kind, title, content_json, source, request_id,
+                    x, y, width, height, status, created_at, updated_at
+             FROM nodes WHERE canvas_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let canvas_nodes = nodes_stmt
+            .query_map([canvas_id], node_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(nodes_stmt);
+
+        for mut node in canvas_nodes {
+            if node.id == target_node.id || (delete_old && node.id == old_node_id) {
+                continue;
+            }
+            if rewrite_node_hidden_refs(&mut node, old_node_id, Some(target_node_id)) {
+                validate_node(&node)?;
+                node.updated_at = now();
+                write_node_update(&transaction, &node)?;
+                updated_reference_node_ids.push(node.id.clone());
+                updated_nodes.push(node);
+            }
+        }
+
+        if delete_old {
+            let mut inc_stmt = transaction.prepare(
+                "SELECT id FROM edges
+                 WHERE canvas_id = ?1 AND (source_node_id = ?2 OR target_node_id = ?2)",
+            )?;
+            let remaining_edge_ids = inc_stmt
+                .query_map(params![canvas_id, old_node_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(inc_stmt);
+            for eid in remaining_edge_ids {
+                if seen_deleted.insert(eid.clone()) {
+                    deleted_edge_ids.push(eid);
+                }
+            }
+            transaction.execute("DELETE FROM nodes WHERE id = ?1", [old_node_id])?;
+        }
+
+        touch_canvas(&transaction, canvas_id)?;
+        transaction.commit()?;
+
+        Ok(ReplaceCanvasNodeResult {
+            updated_edges,
+            deleted_edge_ids,
+            affected_target_node_ids,
+            updated_nodes,
+            updated_reference_node_ids,
+            deleted_old: delete_old,
+        })
+    }
+
+    pub fn delete_canvas_node_and_clean_refs(
+        &self,
+        canvas_id: &str,
+        node_id: &str,
+    ) -> CanvasResult<DeleteCanvasNodeResult> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_canvas_exists(&transaction, canvas_id)?;
+        let node = get_node_by_id(&transaction, node_id)?
+            .filter(|n| n.canvas_id == canvas_id)
+            .ok_or_else(|| CanvasError::NotFound(format!("node not found: {node_id}")))?;
+        if node.kind == "folder" {
+            return Err(CanvasError::Validation(
+                "folder nodes cannot be deleted with ordinary node deletion".to_owned(),
+            ));
+        }
+
+        let mut inc_stmt = transaction.prepare(
+            "SELECT id FROM edges
+             WHERE canvas_id = ?1 AND (source_node_id = ?2 OR target_node_id = ?2)
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let deleted_edge_ids = inc_stmt
+            .query_map(params![canvas_id, node_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(inc_stmt);
+
+        transaction.execute("DELETE FROM nodes WHERE id = ?1", [node_id])?;
+
+        let mut nodes_stmt = transaction.prepare(
+            "SELECT id, canvas_id, kind, title, content_json, source, request_id,
+                    x, y, width, height, status, created_at, updated_at
+             FROM nodes WHERE canvas_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let remaining_nodes = nodes_stmt
+            .query_map([canvas_id], node_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(nodes_stmt);
+
+        let mut updated_nodes = Vec::new();
+        for mut candidate in remaining_nodes {
+            if rewrite_node_hidden_refs(&mut candidate, node_id, None) {
+                validate_node(&candidate)?;
+                candidate.updated_at = now();
+                write_node_update(&transaction, &candidate)?;
+                updated_nodes.push(candidate);
+            }
+        }
+
+        touch_canvas(&transaction, canvas_id)?;
+        transaction.commit()?;
+
+        Ok(DeleteCanvasNodeResult {
+            deleted_node_id: node_id.to_owned(),
+            deleted_edge_ids,
+            updated_nodes,
+        })
+    }
+
+    pub fn set_node_inputs(
+        &self,
+        canvas_id: &str,
+        target_node_id: &str,
+        input_node_ids: &[String],
+        preserve_text_inputs: bool,
+    ) -> CanvasResult<SetNodeInputsResult> {
+        let mut deduped_inputs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw_id in input_node_ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err(CanvasError::Validation(
+                    "inputNodeIds cannot contain empty node IDs".to_owned(),
+                ));
+            }
+            if trimmed == target_node_id {
+                return Err(CanvasError::Validation(
+                    "an edge cannot connect a node to itself".to_owned(),
+                ));
+            }
+            if seen.insert(trimmed.to_owned()) {
+                deduped_inputs.push(trimmed.to_owned());
+            }
+        }
+
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_canvas_exists(&transaction, canvas_id)?;
+        let mut target_node = get_node_by_id(&transaction, target_node_id)?
+            .filter(|n| n.canvas_id == canvas_id)
+            .ok_or_else(|| CanvasError::NotFound(format!("node not found: {target_node_id}")))?;
+
+        let mut source_kinds: BTreeMap<String, String> = BTreeMap::new();
+        for src_id in &deduped_inputs {
+            let src = get_node_by_id(&transaction, src_id)?
+                .filter(|n| n.canvas_id == canvas_id)
+                .ok_or_else(|| {
+                    CanvasError::NotFound(format!("input node not found: {src_id}"))
+                })?;
+            if src.kind == "text" && target_node.kind == "video-generation" {
+                let has_other_video_target: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM edges JOIN nodes ON nodes.id = edges.target_node_id
+                       WHERE edges.source_node_id = ?1 AND edges.target_node_id != ?2
+                         AND nodes.kind = 'video-generation'
+                     )",
+                    params![src.id, target_node.id],
+                    |row| row.get(0),
+                )?;
+                if has_other_video_target {
+                    return Err(CanvasError::Validation(
+                        "一个文本或内容迭代节点只能连接一个视频生成或智能视频生成节点".to_owned(),
+                    ));
+                }
+            }
+            source_kinds.insert(src.id, src.kind);
+        }
+
+        let mut in_stmt = transaction.prepare(
+            "SELECT id, canvas_id, source_node_id, target_node_id, kind,
+                    metadata_json, created_at
+             FROM edges
+             WHERE canvas_id = ?1 AND target_node_id = ?2 AND kind = 'input'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let existing_inputs = in_stmt
+            .query_map(params![canvas_id, target_node_id], edge_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(in_stmt);
+
+        let mut preserved_sources = BTreeSet::new();
+        let mut deleted_edge_ids = Vec::new();
+        for edge in &existing_inputs {
+            let src_is_text = get_node_by_id(&transaction, &edge.source_node_id)?
+                .is_some_and(|n| n.kind == "text");
+            if preserve_text_inputs && src_is_text {
+                preserved_sources.insert(edge.source_node_id.clone());
+            } else {
+                transaction.execute("DELETE FROM edges WHERE id = ?1", [&edge.id])?;
+                deleted_edge_ids.push(edge.id.clone());
+            }
+        }
+
+        let base_utc = Utc::now();
+        let mut created_edges = Vec::new();
+        let mut offset_ms = 0i64;
+        for src_id in &deduped_inputs {
+            if preserved_sources.contains(src_id) {
+                continue;
+            }
+            offset_ms += 1;
+            let edge = EdgeRecord {
+                id: format!("edge:{}", Uuid::new_v4()),
+                canvas_id: canvas_id.to_owned(),
+                source_node_id: src_id.clone(),
+                target_node_id: target_node_id.to_owned(),
+                kind: "input".to_owned(),
+                metadata: json!({}),
+                created_at: (base_utc + chrono::Duration::milliseconds(offset_ms)).to_rfc3339(),
+            };
+            let metadata_json = crate::portable::to_string(&edge.metadata)?;
+            transaction.execute(
+                "INSERT INTO edges (
+                    id, canvas_id, source_node_id, target_node_id, kind,
+                    metadata_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    edge.id,
+                    edge.canvas_id,
+                    edge.source_node_id,
+                    edge.target_node_id,
+                    edge.kind,
+                    metadata_json,
+                    edge.created_at,
+                ],
+            )?;
+            created_edges.push(edge);
+        }
+
+        let mut final_stmt = transaction.prepare(
+            "SELECT id, canvas_id, source_node_id, target_node_id, kind,
+                    metadata_json, created_at
+             FROM edges
+             WHERE canvas_id = ?1 AND target_node_id = ?2 AND kind = 'input'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let incoming_edges = final_stmt
+            .query_map(params![canvas_id, target_node_id], edge_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(final_stmt);
+
+        let incoming_node_ids: Vec<String> = incoming_edges
+            .iter()
+            .map(|edge| edge.source_node_id.clone())
+            .collect();
+        let non_text_media_order: Vec<String> = deduped_inputs
+            .iter()
+            .filter(|id| source_kinds.get(*id).map(String::as_str) != Some("text"))
+            .cloned()
+            .collect();
+        let text_input_order: Vec<String> = deduped_inputs
+            .iter()
+            .filter(|id| source_kinds.get(*id).map(String::as_str) == Some("text"))
+            .cloned()
+            .collect();
+
+        if let Some(obj) = target_node.content.as_object_mut() {
+            obj.insert("mediaInputOrder".to_owned(), json!(non_text_media_order));
+            let active_media_set: BTreeSet<String> = non_text_media_order.into_iter().collect();
+            if let Some(Value::Object(roles)) = obj.get_mut("frameRoles") {
+                roles.retain(|k, _| active_media_set.contains(k));
+            }
+            if !preserve_text_inputs {
+                obj.insert("textInputOrder".to_owned(), json!(text_input_order));
+                let active_valid = obj
+                    .get("activeTextInputId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| text_input_order.iter().any(|t| t == id));
+                if !active_valid {
+                    if let Some(first_text) = text_input_order.first() {
+                        obj.insert("activeTextInputId".to_owned(), json!(first_text));
+                    } else {
+                        obj.remove("activeTextInputId");
+                    }
+                }
+            }
+        }
+        validate_node(&target_node)?;
+        target_node.updated_at = now();
+        write_node_update(&transaction, &target_node)?;
+
+        touch_canvas(&transaction, canvas_id)?;
+        transaction.commit()?;
+
+        Ok(SetNodeInputsResult {
+            updated_node: target_node,
+            deleted_edge_ids,
+            created_edges,
+            incoming_edges,
+            incoming_node_ids,
+        })
+    }
+
+    pub fn sync_target_node_input_order_on_edge_change(
+        &self,
+        canvas_id: &str,
+        target_node_id: &str,
+        source_node_id: &str,
+        added: bool,
+    ) -> CanvasResult<Option<NodeRecord>> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut target) = get_node_by_id(&transaction, target_node_id)?
+            .filter(|n| n.canvas_id == canvas_id)
+        else {
+            return Ok(None);
+        };
+        if !matches!(target.kind.as_str(), "video-generation" | "image-generation") {
+            return Ok(None);
+        }
+        let Some(source) = get_node_by_id(&transaction, source_node_id)? else {
+            return Ok(None);
+        };
+        let is_text = source.kind == "text";
+        let order_key = if is_text {
+            "textInputOrder"
+        } else {
+            "mediaInputOrder"
+        };
+        let mut changed = false;
+        if let Some(obj) = target.content.as_object_mut() {
+            if added {
+                if let Some(Value::Array(arr)) = obj.get_mut(order_key) {
+                    if !arr.iter().any(|v| v.as_str() == Some(source_node_id)) {
+                        arr.push(json!(source_node_id));
+                        changed = true;
+                    }
+                }
+            } else {
+                if let Some(Value::Array(arr)) = obj.get_mut(order_key) {
+                    let before = arr.len();
+                    arr.retain(|v| v.as_str() != Some(source_node_id));
+                    if arr.len() != before {
+                        changed = true;
+                    }
+                }
+                if is_text {
+                    if obj.get("activeTextInputId").and_then(Value::as_str) == Some(source_node_id)
+                    {
+                        obj.remove("activeTextInputId");
+                        changed = true;
+                    }
+                } else if let Some(Value::Object(roles)) = obj.get_mut("frameRoles") {
+                    if roles.remove(source_node_id).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        validate_node(&target)?;
+        target.updated_at = now();
+        write_node_update(&transaction, &target)?;
+        touch_canvas(&transaction, canvas_id)?;
+        transaction.commit()?;
+        Ok(Some(target))
+    }
+}
+
+fn rewrite_string_array_id(arr: &mut Vec<Value>, old_id: &str, new_id: Option<&str>) -> bool {
+    let mut next = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    let mut changed = false;
+    for item in arr.iter() {
+        let Some(s) = item.as_str() else {
+            next.push(item.clone());
+            continue;
+        };
+        if s == old_id {
+            changed = true;
+            if let Some(replacement) = new_id {
+                if seen.insert(replacement.to_owned()) {
+                    next.push(json!(replacement));
+                }
+            }
+        } else if seen.insert(s.to_owned()) {
+            next.push(json!(s));
+        } else {
+            changed = true;
+        }
+    }
+    if changed {
+        *arr = next;
+    }
+    changed
+}
+
+fn rewrite_reference_selection_value(
+    value: &mut Value,
+    old_id: &str,
+    new_id: Option<&str>,
+) -> bool {
+    let Some(assets) = value.get_mut("assets").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut next = Vec::with_capacity(assets.len());
+    let mut seen = BTreeSet::new();
+    let mut changed = false;
+    for asset in assets.iter() {
+        let mut entry = asset.clone();
+        let src = entry
+            .get("sourceId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match src {
+            Some(ref id) if id == old_id => {
+                changed = true;
+                if let Some(replacement) = new_id {
+                    if seen.insert(replacement.to_owned()) {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert("sourceId".to_owned(), json!(replacement));
+                        }
+                        next.push(entry);
+                    }
+                }
+            }
+            Some(id) => {
+                if seen.insert(id) {
+                    next.push(entry);
+                } else {
+                    changed = true;
+                }
+            }
+            None => next.push(entry),
+        }
+    }
+    if changed {
+        *assets = next;
+    }
+    changed
+}
+
+fn rewrite_node_hidden_refs(node: &mut NodeRecord, old_id: &str, new_id: Option<&str>) -> bool {
+    let Some(obj) = node.content.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if node.kind == "text" {
+        if let Some(rs) = obj.get_mut("referenceSelection") {
+            changed |= rewrite_reference_selection_value(rs, old_id, new_id);
+        }
+        if let Some(Value::Array(versions)) = obj.get_mut("promptVersions") {
+            for version in versions.iter_mut() {
+                if let Some(v_obj) = version.as_object_mut() {
+                    if let Some(rs) = v_obj.get_mut("referenceSelection") {
+                        changed |= rewrite_reference_selection_value(rs, old_id, new_id);
+                    }
+                    if let Some(Value::Array(derived)) = v_obj.get_mut("derivedFrom") {
+                        let mut next_derived = Vec::with_capacity(derived.len());
+                        let mut seen = BTreeSet::new();
+                        let mut derived_changed = false;
+                        for item in derived.iter() {
+                            let mut entry = item.clone();
+                            let nid = entry
+                                .get("nodeId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            match nid {
+                                Some(ref id) if id == old_id => {
+                                    derived_changed = true;
+                                    if let Some(replacement) = new_id {
+                                        if seen.insert(replacement.to_owned()) {
+                                            if let Some(d_obj) = entry.as_object_mut() {
+                                                d_obj.insert("nodeId".to_owned(), json!(replacement));
+                                            }
+                                            next_derived.push(entry);
+                                        }
+                                    }
+                                }
+                                Some(id) => {
+                                    if seen.insert(id) {
+                                        next_derived.push(entry);
+                                    } else {
+                                        derived_changed = true;
+                                    }
+                                }
+                                None => next_derived.push(entry),
+                            }
+                        }
+                        if derived_changed {
+                            *derived = next_derived;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(node.kind.as_str(), "video-generation" | "image-generation") {
+        if let Some(Value::Array(arr)) = obj.get_mut("mediaInputOrder") {
+            changed |= rewrite_string_array_id(arr, old_id, new_id);
+        }
+        if let Some(Value::Array(arr)) = obj.get_mut("textInputOrder") {
+            changed |= rewrite_string_array_id(arr, old_id, new_id);
+        }
+        if obj.get("activeTextInputId").and_then(Value::as_str) == Some(old_id) {
+            if let Some(replacement) = new_id {
+                obj.insert("activeTextInputId".to_owned(), json!(replacement));
+            } else {
+                obj.remove("activeTextInputId");
+            }
+            changed = true;
+        }
+        if let Some(Value::Object(roles)) = obj.get_mut("frameRoles") {
+            if let Some(role_val) = roles.remove(old_id) {
+                if let Some(replacement) = new_id {
+                    if !roles.contains_key(replacement) {
+                        roles.insert(replacement.to_owned(), role_val);
+                    }
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if matches!(node.kind.as_str(), "generated-video" | "generated-image") {
+        if let Some(replacement) = new_id {
+            if obj.get("sourceGeneratorId").and_then(Value::as_str) == Some(old_id) {
+                obj.insert("sourceGeneratorId".to_owned(), json!(replacement));
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 fn rewrite_asset_paths_in_value(

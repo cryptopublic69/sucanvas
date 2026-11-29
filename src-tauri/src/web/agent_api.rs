@@ -46,7 +46,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use futures_util::StreamExt;
@@ -54,7 +54,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -305,6 +305,22 @@ impl AgentJobStore {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn list_active_for_canvas(&self, canvas_id: &str) -> Result<Vec<AgentJobRecord>, String> {
+        let connection = self.connection.lock().map_err(|_| "任务存储锁已损坏".to_owned())?;
+        let mut stmt = connection
+            .prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM agent_jobs
+                 WHERE canvas_id = ?1 AND status IN ('queued', 'running')"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([canvas_id], Self::map_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +401,32 @@ pub(crate) fn router(state: WebState) -> Router {
         .route("/v1/agent/capabilities", get(get_capabilities))
         .route("/v1/agent/canvases", get(list_canvases).post(create_canvas))
         .route("/v1/agent/canvases/{canvas_id}/nodes", get(get_canvas_nodes))
+        .route(
+            "/v1/agent/canvases/{canvas_id}/nodes/{node_id}",
+            patch(patch_canvas_node).delete(delete_canvas_node),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/asset",
+            put(replace_node_asset)
+                .post(replace_node_asset)
+                .layer(DefaultBodyLimit::max(upload_limit)),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/replace",
+            post(replace_canvas_node),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/inputs",
+            put(set_node_inputs),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/edges",
+            post(create_canvas_edge),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/edges/{edge_id}",
+            delete(delete_canvas_edge),
+        )
         .route(
             "/v1/agent/assets",
             post(upload_asset).layer(DefaultBodyLimit::max(upload_limit)),
@@ -955,6 +997,13 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "features": {
+            "assetReplace": true,
+            "nodeReplace": true,
+            "nodeDelete": true,
+            "edgeMutations": true,
+            "nodePatch": true,
+        },
         "kinds": ["h3-video", "external-video"],
         "channels": channels,
         "externalProviders": external_providers,
@@ -2084,6 +2133,700 @@ async fn upload_asset(State(state): State<WebState>, mut multipart: Multipart) -
         })),
     )
         .into_response()
+}
+
+fn canvas_error_response(error: crate::db::CanvasError) -> Response {
+    match error {
+        crate::db::CanvasError::NotFound(msg) => api_error(StatusCode::NOT_FOUND, msg),
+        crate::db::CanvasError::Conflict(msg) => api_error(StatusCode::CONFLICT, msg),
+        crate::db::CanvasError::Validation(msg) => {
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_error(status, msg)
+        }
+        other => api_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+fn find_blocking_active_jobs(
+    state: &WebState,
+    canvas_id: &str,
+    node_id: &str,
+    edges: &[crate::models::EdgeRecord],
+    nodes: &[NodeRecord],
+) -> Vec<String> {
+    let mut blocking = BTreeSet::new();
+    let has_edge_into = |target_gen_id: &str| {
+        edges
+            .iter()
+            .any(|e| e.source_node_id == node_id && e.target_node_id == target_gen_id)
+    };
+
+    if let Ok(jobs) = state.agent_jobs.list_active_for_canvas(canvas_id) {
+        for job in jobs {
+            let matches_direct = job.source_node_id.as_deref() == Some(node_id)
+                || job.generator_node_id.as_deref() == Some(node_id)
+                || job.placeholder_node_id.as_deref() == Some(node_id)
+                || job.snapshot.get("promptNodeId").and_then(Value::as_str) == Some(node_id);
+            let matches_upstream = job
+                .generator_node_id
+                .as_deref()
+                .is_some_and(has_edge_into);
+            if matches_direct || matches_upstream {
+                blocking.insert(job.id);
+            }
+        }
+    }
+
+    if let Ok(ext_jobs) = state.external_jobs.list_active_for_canvas(canvas_id) {
+        for job in ext_jobs {
+            if job.generator_node_id == node_id
+                || job.placeholder_node_id == node_id
+                || has_edge_into(&job.generator_node_id)
+            {
+                blocking.insert(job.id);
+            }
+        }
+    }
+
+    for node in nodes {
+        if node.content.get("generationPlaceholder").and_then(Value::as_bool) == Some(true)
+            && matches!(
+                node.content.get("status").and_then(Value::as_str),
+                Some("queued" | "running" | "pending")
+            )
+        {
+            let gen_id = node
+                .content
+                .get("sourceGeneratorId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if node.id == node_id || gen_id == node_id || (!gen_id.is_empty() && has_edge_into(gen_id)) {
+                blocking.insert(node.id.clone());
+            }
+        }
+    }
+
+    blocking.into_iter().collect()
+}
+
+fn affected_target_node_ids_for_source(
+    edges: &[crate::models::EdgeRecord],
+    source_node_id: &str,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for edge in edges {
+        if edge.source_node_id == source_node_id && seen.insert(edge.target_node_id.clone()) {
+            ids.push(edge.target_node_id.clone());
+        }
+    }
+    ids
+}
+
+async fn replace_node_asset(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    mut multipart: Multipart,
+) -> Response {
+    let state = state.connection_snapshot();
+    let actor = resolve_actor(&state);
+    let import_dir = match storage::input_root(&state) {
+        Ok(root) => root.join(IMPORT_FOLDER),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+    };
+    if let Err(error) = std::fs::create_dir_all(&import_dir) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+
+    let mut new_title: Option<String> = None;
+    let mut staged_file: Option<(PathBuf, String, &'static str, String)> = None;
+
+    let parse_result: Result<(), String> = async {
+        let mut total_bytes = 0usize;
+        while let Some(mut field) = multipart.next_field().await.map_err(|e| e.to_string())? {
+            let field_name = field.name().unwrap_or("").to_owned();
+            if field_name == "file" {
+                if staged_file.is_some() {
+                    return Err("每次请求只能上传一个 file 字段".into());
+                }
+                let raw_name = field.file_name().unwrap_or("upload.bin").to_owned();
+                let ext = raw_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let media_kind = detect_media_kind(&ext)
+                    .ok_or_else(|| "不支持的参考素材格式（仅支持常见图片、音频、视频）".to_owned())?;
+                let safe_name = sanitize_upload_filename(&raw_name, &ext);
+                let staging_dir = state
+                    .core
+                    .data_dir
+                    .join("uploads")
+                    .join(Uuid::new_v4().to_string());
+                tokio::fs::create_dir_all(&staging_dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let staging_path = staging_dir.join(&safe_name);
+                let mut file = tokio::fs::File::create(&staging_path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                while let Some(chunk) = field.chunk().await.map_err(|e| e.to_string())? {
+                    total_bytes += chunk.len();
+                    if total_bytes > state.config.max_upload_bytes {
+                        return Err("上传文件超过服务器大小限制".into());
+                    }
+                    file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                }
+                file.flush().await.map_err(|e| e.to_string())?;
+                staged_file = Some((staging_path, safe_name, media_kind, ext));
+            } else if field_name == "title" {
+                let text = field.text().await.map_err(|e| e.to_string())?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    new_title = Some(trimmed.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let cleanup_staging = |path: &Path| {
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    };
+
+    if let Err(error) = parse_result {
+        if let Some((path, ..)) = staged_file {
+            cleanup_staging(&path);
+        }
+        return api_error(StatusCode::BAD_REQUEST, error);
+    }
+
+    let Some((staging_path, safe_name, media_kind, ext)) = staged_file else {
+        return api_error(StatusCode::BAD_REQUEST, "缺少 file 上传字段");
+    };
+
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            cleanup_staging(&staging_path);
+            return canvas_error_response(error);
+        }
+    };
+    let Some(existing_node) = snapshot.nodes.iter().find(|n| n.id == node_id).cloned() else {
+        cleanup_staging(&staging_path);
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("画布 {canvas_id} 中找不到节点：{node_id}"),
+        );
+    };
+    if !matches!(existing_node.kind.as_str(), "image" | "audio" | "video") {
+        cleanup_staging(&staging_path);
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "只能原地替换 image/audio/video 媒体节点文件，当前节点类型为：{}",
+                existing_node.kind
+            ),
+        );
+    }
+    if existing_node.kind != media_kind {
+        cleanup_staging(&staging_path);
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "上传文件类型为 {media_kind}，与目标节点类型 {} 不匹配",
+                existing_node.kind
+            ),
+        );
+    }
+
+    let destination = import_dir.join(format!("asset-{}.{ext}", Uuid::new_v4()));
+    if let Err(error) = std::fs::copy(&staging_path, &destination) {
+        cleanup_staging(&staging_path);
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("保存替换素材失败：{error}"),
+        );
+    }
+    cleanup_staging(&staging_path);
+
+    let previous_asset_path = existing_node
+        .content
+        .get("assetPath")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let asset_ref = storage::encode(&state, &destination.to_string_lossy());
+    let mime_type = mime_type_for_media(media_kind, &safe_name);
+
+    let mut content_map = existing_node.content.as_object().cloned().unwrap_or_default();
+    content_map.insert("assetPath".to_owned(), json!(asset_ref));
+    content_map.insert("mimeType".to_owned(), json!(mime_type));
+    content_map.insert("originalName".to_owned(), json!(safe_name));
+    for stale_key in [
+        "posterDataUrl",
+        "posterError",
+        "thumbnailDataUrl",
+        "thumbnailUrl",
+        "resizedAssetPath",
+        "resizedFromAssetPath",
+        "naturalWidth",
+        "naturalHeight",
+        "duration",
+    ] {
+        content_map.remove(stale_key);
+    }
+
+    let updated_node = match state.core.database.update_node(UpdateNodeInput {
+        id: node_id.clone(),
+        title: new_title,
+        content: Some(Value::Object(content_map)),
+        x: None,
+        y: None,
+        width: None,
+        height: None,
+        status: None,
+    }) {
+        Ok(node) => node,
+        Err(error) => {
+            let _ = std::fs::remove_file(&destination);
+            return canvas_error_response(error);
+        }
+    };
+
+    let _ = state.media.register(
+        &state.media_roots(),
+        &asset_ref,
+        "upload",
+        &actor.user_id,
+        chrono::Utc::now(),
+    );
+    let _ = state.handle.emit("canvas://node-updated", updated_node.clone());
+    let affected_target_node_ids = affected_target_node_ids_for_source(&snapshot.edges, &node_id);
+
+    Json(json!({
+        "ok": true,
+        "node": updated_node,
+        "assetRef": asset_ref,
+        "previousAssetPath": previous_asset_path,
+        "affectedTargetNodeIds": affected_target_node_ids,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceNodeInput {
+    target_node_id: String,
+    #[serde(default)]
+    delete_old: bool,
+    #[serde(default)]
+    preserve_position: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn replace_canvas_node(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    Json(input): Json<ReplaceNodeInput>,
+) -> Response {
+    let state = state.connection_snapshot();
+    let target_node_id = input.target_node_id.trim().to_owned();
+    if target_node_id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "targetNodeId 不能为空");
+    }
+
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return canvas_error_response(error),
+    };
+    if !snapshot.nodes.iter().any(|n| n.id == node_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("画布 {canvas_id} 中找不到节点：{node_id}"),
+        );
+    }
+    if !snapshot.nodes.iter().any(|n| n.id == target_node_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("画布 {canvas_id} 中找不到目标节点：{target_node_id}"),
+        );
+    }
+
+    if input.delete_old && !input.force {
+        let blocking =
+            find_blocking_active_jobs(&state, &canvas_id, &node_id, &snapshot.edges, &snapshot.nodes);
+        if !blocking.is_empty() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("节点 {node_id} 正被运行中的任务引用，无法直接删除旧节点"),
+                    "blockingJobIds": blocking,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let res = match state.core.database.replace_canvas_node(
+        &canvas_id,
+        &node_id,
+        &target_node_id,
+        input.delete_old,
+        input.preserve_position,
+    ) {
+        Ok(res) => res,
+        Err(error) => return canvas_error_response(error),
+    };
+
+    for deleted_edge_id in &res.deleted_edge_ids {
+        let _ = state
+            .handle
+            .emit_in_canvas("canvas://edge-deleted", &canvas_id, deleted_edge_id);
+    }
+    for updated_edge in &res.updated_edges {
+        let _ = state.handle.emit("canvas://edge-updated", updated_edge.clone());
+    }
+    for updated_node in &res.updated_nodes {
+        let _ = state.handle.emit("canvas://node-updated", updated_node.clone());
+    }
+    if res.deleted_old {
+        let _ = state
+            .handle
+            .emit_in_canvas("canvas://node-deleted", &canvas_id, &node_id);
+    }
+
+    let updated_edge_ids: Vec<String> = res.updated_edges.iter().map(|e| e.id.clone()).collect();
+    Json(json!({
+        "ok": true,
+        "replacedNodeId": node_id,
+        "targetNodeId": target_node_id,
+        "updatedEdgeIds": updated_edge_ids,
+        "deletedEdgeIds": res.deleted_edge_ids,
+        "affectedTargetNodeIds": res.affected_target_node_ids,
+        "updatedReferenceNodeIds": res.updated_reference_node_ids,
+        "deletedOld": res.deleted_old,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct DeleteNodeQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_canvas_node(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    Query(query): Query<DeleteNodeQuery>,
+) -> Response {
+    let state = state.connection_snapshot();
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return canvas_error_response(error),
+    };
+    if !snapshot.nodes.iter().any(|n| n.id == node_id) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("画布 {canvas_id} 中找不到节点：{node_id}"),
+        );
+    }
+
+    if !query.force {
+        let blocking =
+            find_blocking_active_jobs(&state, &canvas_id, &node_id, &snapshot.edges, &snapshot.nodes);
+        if !blocking.is_empty() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("节点 {node_id} 正被排队或运行中的任务引用，传 ?force=true 可强制删除"),
+                    "blockingJobIds": blocking,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let res = match state
+        .core
+        .database
+        .delete_canvas_node_and_clean_refs(&canvas_id, &node_id)
+    {
+        Ok(res) => res,
+        Err(error) => return canvas_error_response(error),
+    };
+
+    for deleted_edge_id in &res.deleted_edge_ids {
+        let _ = state
+            .handle
+            .emit_in_canvas("canvas://edge-deleted", &canvas_id, deleted_edge_id);
+    }
+    for updated_node in &res.updated_nodes {
+        let _ = state.handle.emit("canvas://node-updated", updated_node.clone());
+    }
+    let _ = state
+        .handle
+        .emit_in_canvas("canvas://node-deleted", &canvas_id, &res.deleted_node_id);
+
+    Json(json!({
+        "ok": true,
+        "deletedNodeId": res.deleted_node_id,
+        "deletedEdgeIds": res.deleted_edge_ids,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchNodeInput {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+}
+
+async fn patch_canvas_node(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    Json(input): Json<PatchNodeInput>,
+) -> Response {
+    let state = state.connection_snapshot();
+    if let Some(x) = input.x {
+        if !x.is_finite() {
+            return api_error(StatusCode::BAD_REQUEST, "无效的 x 坐标");
+        }
+    }
+    if let Some(y) = input.y {
+        if !y.is_finite() {
+            return api_error(StatusCode::BAD_REQUEST, "无效的 y 坐标");
+        }
+    }
+    let trimmed_title = input
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let _guard = state.media_guard.clone().lock_owned().await;
+    match state.core.database.get_node_in_canvas(&canvas_id, &node_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("画布 {canvas_id} 中找不到节点：{node_id}"),
+            )
+        }
+        Err(error) => return canvas_error_response(error),
+    }
+
+    let updated = match state.core.database.update_node(UpdateNodeInput {
+        id: node_id,
+        title: trimmed_title,
+        content: None,
+        x: input.x,
+        y: input.y,
+        width: None,
+        height: None,
+        status: None,
+    }) {
+        Ok(node) => node,
+        Err(error) => return canvas_error_response(error),
+    };
+    let _ = state.handle.emit("canvas://node-updated", updated.clone());
+    Json(json!({
+        "ok": true,
+        "node": updated,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCanvasEdgeBody {
+    source_node_id: String,
+    target_node_id: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    metadata: Option<Value>,
+}
+
+async fn create_canvas_edge(
+    State(state): State<WebState>,
+    AxumPath(canvas_id): AxumPath<String>,
+    Json(input): Json<CreateCanvasEdgeBody>,
+) -> Response {
+    let state = state.connection_snapshot();
+    let source_node_id = input.source_node_id.trim().to_owned();
+    let target_node_id = input.target_node_id.trim().to_owned();
+    if source_node_id.is_empty() || target_node_id.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "sourceNodeId 与 targetNodeId 不能为空");
+    }
+    let kind = input
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("input")
+        .to_owned();
+
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let (edge, created) = match state.core.database.create_edge_with_status(CreateEdgeInput {
+        canvas_id: Some(canvas_id.clone()),
+        source_node_id: source_node_id.clone(),
+        target_node_id: target_node_id.clone(),
+        kind: Some(kind.clone()),
+        metadata: input.metadata.unwrap_or_else(|| json!({})),
+    }) {
+        Ok(res) => res,
+        Err(error) => return canvas_error_response(error),
+    };
+
+    if created {
+        if kind == "input" {
+            if let Ok(Some(updated_target)) = state
+                .core
+                .database
+                .sync_target_node_input_order_on_edge_change(
+                    &canvas_id,
+                    &target_node_id,
+                    &source_node_id,
+                    true,
+                )
+            {
+                let _ = state.handle.emit("canvas://node-updated", updated_target);
+            }
+        }
+        let _ = state.handle.emit("canvas://edge-created", edge.clone());
+    }
+
+    (
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(json!({
+            "ok": true,
+            "created": created,
+            "edge": edge,
+        })),
+    )
+        .into_response()
+}
+
+async fn delete_canvas_edge(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, edge_id)): AxumPath<(String, String)>,
+) -> Response {
+    let state = state.connection_snapshot();
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let edge = match state.core.database.get_edge_in_canvas(&canvas_id, &edge_id) {
+        Ok(Some(edge)) => edge,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("画布 {canvas_id} 中找不到连线：{edge_id}"),
+            )
+        }
+        Err(error) => return canvas_error_response(error),
+    };
+
+    if let Err(error) = state.core.database.delete_edge(&edge_id) {
+        return canvas_error_response(error);
+    }
+
+    if edge.kind == "input" {
+        if let Ok(Some(updated_target)) = state
+            .core
+            .database
+            .sync_target_node_input_order_on_edge_change(
+                &canvas_id,
+                &edge.target_node_id,
+                &edge.source_node_id,
+                false,
+            )
+        {
+            let _ = state.handle.emit("canvas://node-updated", updated_target);
+        }
+    }
+    let _ = state
+        .handle
+        .emit_in_canvas("canvas://edge-deleted", &canvas_id, &edge_id);
+
+    Json(json!({
+        "ok": true,
+        "deletedEdgeId": edge_id,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetNodeInputsBody {
+    input_node_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    preserve_text_inputs: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn set_node_inputs(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    Json(input): Json<SetNodeInputsBody>,
+) -> Response {
+    let state = state.connection_snapshot();
+    let _guard = state.media_guard.clone().lock_owned().await;
+    let res = match state.core.database.set_node_inputs(
+        &canvas_id,
+        &node_id,
+        &input.input_node_ids,
+        input.preserve_text_inputs,
+    ) {
+        Ok(res) => res,
+        Err(error) => return canvas_error_response(error),
+    };
+
+    for deleted_edge_id in &res.deleted_edge_ids {
+        let _ = state
+            .handle
+            .emit_in_canvas("canvas://edge-deleted", &canvas_id, deleted_edge_id);
+    }
+    for edge in &res.created_edges {
+        let _ = state.handle.emit("canvas://edge-created", edge.clone());
+    }
+    let _ = state.handle.emit("canvas://node-updated", res.updated_node.clone());
+
+    Json(json!({
+        "ok": true,
+        "nodeId": node_id,
+        "inputNodeIds": input.input_node_ids,
+        "incomingNodeIds": res.incoming_node_ids,
+        "deletedEdgeIds": res.deleted_edge_ids,
+        "edges": res.incoming_edges,
+    }))
+    .into_response()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -7245,6 +7988,500 @@ mod tests {
         assert!(ext_json.get("effectiveMegapixels").is_none());
         assert_eq!(ext_json["externalProvider"], "jimeng-cn");
         assert_eq!(ext_json["presetName"], "即梦 CN · Seedance 2.5");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn canvas_node_asset_replace_rewire_and_edge_mutations_preserve_order_and_emit_sse() {
+        let (root, state, app) = setup_test_env("http://127.0.0.1:9");
+        let mut sse_rx = state.handle.events.subscribe();
+
+        // 1) Capabilities exposes new mutation features.
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(cap["features"]["assetReplace"], true);
+        assert_eq!(cap["features"]["nodeReplace"], true);
+        assert_eq!(cap["features"]["nodeDelete"], true);
+        assert_eq!(cap["features"]["edgeMutations"], true);
+        assert_eq!(cap["features"]["nodePatch"], true);
+
+        // Setup canvas with two text nodes, three image nodes (old_ref, keep_ref, v2_ref), and two generators.
+        let canvas = state.core.database.create_project("Mutation Canvas").unwrap().canvas;
+        let cid = canvas.id.clone();
+
+        let mk_img = |name: &str, x: f64, y: f64, extra: bool| {
+            let mut content = json!({
+                "assetPath": format!("sucanvas-input://sucanvas-imports/{name}"),
+                "mimeType": "image/png",
+                "originalName": name,
+            });
+            if extra {
+                content["posterDataUrl"] = json!("data:image/png;base64,STALE");
+                content["naturalWidth"] = json!(640);
+            }
+            state
+                .core
+                .database
+                .create_node(CreateNodeInput {
+                    canvas_id: Some(cid.clone()),
+                    kind: Some("image".to_owned()),
+                    title: name.to_owned(),
+                    content,
+                    source: Some("agent".to_owned()),
+                    request_id: None,
+                    x: Some(x),
+                    y: Some(y),
+                    width: Some(360.0),
+                    height: Some(300.0),
+                })
+                .unwrap()
+                .node
+        };
+        let old_ref = mk_img("old_v1.png", 100.0, 200.0, true);
+        let keep_ref = mk_img("keep.png", 100.0, 560.0, false);
+        let v2_ref = mk_img("fixed_v2.png", 900.0, 900.0, false);
+
+        let text_s1 = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(cid.clone()),
+                kind: Some("text".to_owned()),
+                title: "S01 Prompt".to_owned(),
+                content: json!({
+                    "text": "Scene 1",
+                    "referenceSelection": {
+                        "assets": [
+                            { "sourceId": old_ref.id, "kind": "image" },
+                            { "sourceId": keep_ref.id, "kind": "image" }
+                        ]
+                    },
+                    "promptVersions": [{
+                        "id": "ver-1",
+                        "label": "v1",
+                        "title": "S01 Prompt",
+                        "text": "Scene 1",
+                        "referenceSelection": {
+                            "assets": [
+                                { "sourceId": old_ref.id, "kind": "image" },
+                                { "sourceId": keep_ref.id, "kind": "image" }
+                            ]
+                        }
+                    }],
+                    "activePromptVersionId": "ver-1",
+                }),
+                source: Some("agent".to_owned()),
+                request_id: None,
+                x: Some(500.0),
+                y: Some(200.0),
+                width: Some(460.0),
+                height: Some(320.0),
+            })
+            .unwrap()
+            .node;
+
+        let gen1 = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(cid.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "Gen 1".to_owned(),
+                content: json!({
+                    "mediaInputOrder": [old_ref.id, keep_ref.id],
+                    "frameRoles": {
+                        old_ref.id.clone(): "first",
+                        keep_ref.id.clone(): "last"
+                    },
+                }),
+                source: Some("agent".to_owned()),
+                request_id: None,
+                x: Some(1020.0),
+                y: Some(200.0),
+                width: Some(460.0),
+                height: Some(840.0),
+            })
+            .unwrap()
+            .node;
+        let gen2 = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(cid.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "Gen 2".to_owned(),
+                content: json!({}),
+                source: Some("agent".to_owned()),
+                request_id: None,
+                x: Some(1020.0),
+                y: Some(1200.0),
+                width: Some(460.0),
+                height: Some(840.0),
+            })
+            .unwrap()
+            .node;
+
+        // Wire edges in exact order with distinct timestamps:
+        // gen1: [old_ref, keep_ref, text_s1] -> replacing old_ref with v2_ref MUST keep [v2_ref, keep_ref, text_s1].
+        // gen2: [keep_ref, old_ref] -> replacing old_ref with v2_ref MUST keep [keep_ref, v2_ref].
+        for (src, tgt) in [
+            (&old_ref.id, &gen1.id),
+            (&keep_ref.id, &gen1.id),
+            (&text_s1.id, &gen1.id),
+            (&keep_ref.id, &gen2.id),
+            (&old_ref.id, &gen2.id),
+        ] {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            state
+                .core
+                .database
+                .create_edge(CreateEdgeInput {
+                    canvas_id: Some(cid.clone()),
+                    source_node_id: src.clone(),
+                    target_node_id: tgt.clone(),
+                    kind: Some("input".to_owned()),
+                    metadata: json!({}),
+                })
+                .unwrap();
+        }
+        while sse_rx.try_recv().is_ok() {}
+
+        // 2) PUT /asset replaces old_ref file in place, clears stale posterDataUrl, preserves ID/coords/edges, emits SSE.
+        let boundary = "----replaceassetboundary";
+        let replace_mp = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n新标题V1B\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"replaced_v1b.webp\"\r\nContent-Type: image/webp\r\n\r\nWEBPDATA\r\n--{boundary}--\r\n"
+        );
+        let (rep_asset_status, rep_asset_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}/asset", old_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                        .body(Body::from(replace_mp))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(rep_asset_status, StatusCode::OK, "body={rep_asset_body}");
+        assert_eq!(rep_asset_body["previousAssetPath"], "sucanvas-input://sucanvas-imports/old_v1.png");
+        assert_eq!(rep_asset_body["node"]["id"], old_ref.id);
+        assert_eq!(rep_asset_body["node"]["title"], "新标题V1B");
+        assert_eq!(rep_asset_body["node"]["x"], 100.0);
+        assert_eq!(rep_asset_body["node"]["y"], 200.0);
+        assert_eq!(rep_asset_body["node"]["content"]["mimeType"], "image/webp");
+        assert!(rep_asset_body["node"]["content"].get("posterDataUrl").is_none());
+        assert_eq!(
+            rep_asset_body["affectedTargetNodeIds"],
+            json!([gen1.id, gen2.id])
+        );
+
+        // Mismatched media kind (mp4 onto image node) via POST returns 400.
+        let bad_mp = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"wrong.mp4\"\r\nContent-Type: video/mp4\r\n\r\nMP4DATA\r\n--{boundary}--\r\n"
+        );
+        let (bad_asset_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}/asset", old_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                        .body(Body::from(bad_mp))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_asset_status, StatusCode::BAD_REQUEST);
+
+        let mut seen_events = Vec::new();
+        while let Ok(ev) = sse_rx.try_recv() {
+            seen_events.push(ev["event"].as_str().unwrap_or("").to_owned());
+        }
+        assert!(seen_events.contains(&"canvas://node-updated".to_owned()));
+
+        // 3) POST /replace rebinds outgoing edges preserving exact order, migrates hidden refs, moves position, deletes old.
+        let canvas_before_replace = state.core.database.load_project(&cid).unwrap().canvas.updated_at;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let (rep_node_status, rep_node_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}/replace", old_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "targetNodeId": v2_ref.id,
+                                "deleteOld": true,
+                                "preservePosition": true,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(rep_node_status, StatusCode::OK, "body={rep_node_body}");
+        assert_eq!(rep_node_body["deletedOld"], true);
+        assert_eq!(rep_node_body["updatedEdgeIds"].as_array().unwrap().len(), 2);
+        assert_eq!(rep_node_body["affectedTargetNodeIds"], json!([gen1.id, gen2.id]));
+
+        let after_replace = state.core.database.load_project(&cid).unwrap();
+        assert!(after_replace.canvas.updated_at > canvas_before_replace);
+        assert!(!after_replace.nodes.iter().any(|n| n.id == old_ref.id));
+        let v2_loaded = after_replace.nodes.iter().find(|n| n.id == v2_ref.id).unwrap();
+        assert_eq!(v2_loaded.x, 100.0);
+        assert_eq!(v2_loaded.y, 200.0);
+
+        let gen1_loaded = after_replace.nodes.iter().find(|n| n.id == gen1.id).unwrap();
+        assert_eq!(gen1_loaded.content["mediaInputOrder"], json!([v2_ref.id, keep_ref.id]));
+        assert_eq!(gen1_loaded.content["frameRoles"][&v2_ref.id], "first");
+        assert!(gen1_loaded.content["frameRoles"].get(&old_ref.id).is_none());
+
+        let text_loaded = after_replace.nodes.iter().find(|n| n.id == text_s1.id).unwrap();
+        assert_eq!(
+            text_loaded.content["referenceSelection"]["assets"][0]["sourceId"],
+            v2_ref.id
+        );
+        assert_eq!(
+            text_loaded.content["promptVersions"][0]["referenceSelection"]["assets"][0]["sourceId"],
+            v2_ref.id
+        );
+
+        // Verify GET /nodes incomingNodeIds preserved exact relative slot order on BOTH generators.
+        let (_, vg_nodes_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes?kind=video-generation"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let vg1_summary = vg_nodes_body["nodes"].as_array().unwrap().iter().find(|n| n["id"] == gen1.id).unwrap();
+        let vg2_summary = vg_nodes_body["nodes"].as_array().unwrap().iter().find(|n| n["id"] == gen2.id).unwrap();
+        assert_eq!(vg1_summary["incomingNodeIds"], json!([v2_ref.id, keep_ref.id, text_s1.id]));
+        assert_eq!(vg2_summary["incomingNodeIds"], json!([keep_ref.id, v2_ref.id]));
+
+        let mut replace_events = Vec::new();
+        while let Ok(ev) = sse_rx.try_recv() {
+            replace_events.push(ev["event"].as_str().unwrap_or("").to_owned());
+        }
+        assert!(replace_events.contains(&"canvas://edge-updated".to_owned()));
+        assert!(replace_events.contains(&"canvas://node-updated".to_owned()));
+        assert!(replace_events.contains(&"canvas://node-deleted".to_owned()));
+
+        // 4) DELETE node returns 409 Conflict when an active running job references it, succeeds with force=true.
+        state
+            .agent_jobs
+            .insert(&AgentJobRecord {
+                id: "job:active-block".to_owned(),
+                request_id: "req:active-block".to_owned(),
+                canvas_id: cid.clone(),
+                kind: "h3-video".to_owned(),
+                channel: "local".to_owned(),
+                entry_mode: "node".to_owned(),
+                preset_name: "测试快速预设".to_owned(),
+                status: "running".to_owned(),
+                client_id: "c-block".to_owned(),
+                prompt_id: None,
+                source_node_id: Some(text_s1.id.clone()),
+                generator_node_id: Some(gen1.id.clone()),
+                placeholder_node_id: None,
+                output_node_ids: Vec::new(),
+                outputs: Vec::new(),
+                snapshot: json!({ "promptNodeId": text_s1.id }),
+                seed: None,
+                execution_elapsed_seconds: None,
+                error: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+            })
+            .unwrap();
+        let (conflict_status, conflict_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}", keep_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(conflict_status, StatusCode::CONFLICT, "body={conflict_body}");
+        assert_eq!(conflict_body["blockingJobIds"], json!(["job:active-block"]));
+
+        // 5) PUT /nodes/{gen1}/inputs reorders media while preserving text edge; POST/DELETE edges + PATCH node.
+        let (set_in_status, set_in_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}/inputs", gen1.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "inputNodeIds": [keep_ref.id, v2_ref.id],
+                                "preserveTextInputs": true,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(set_in_status, StatusCode::OK, "body={set_in_body}");
+        assert_eq!(set_in_body["incomingNodeIds"], json!([text_s1.id, keep_ref.id, v2_ref.id]));
+
+        // Self-loop edge returns 400.
+        let (self_edge_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/canvases/{cid}/edges"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "sourceNodeId": v2_ref.id,
+                                "targetNodeId": v2_ref.id,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(self_edge_status, StatusCode::BAD_REQUEST);
+
+        // Duplicate POST /edges returns 200 idempotent created=false.
+        let (dup_edge_status, dup_edge_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/canvases/{cid}/edges"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "sourceNodeId": v2_ref.id,
+                                "targetNodeId": gen1.id,
+                                "kind": "input",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dup_edge_status, StatusCode::OK);
+        assert_eq!(dup_edge_body["created"], false);
+        let edge_id_to_del = dup_edge_body["edge"]["id"].as_str().unwrap().to_owned();
+
+        // DELETE /edges/{edgeId}
+        let (del_edge_status, del_edge_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v1/agent/canvases/{cid}/edges/{edge_id_to_del}"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(del_edge_status, StatusCode::OK, "body={del_edge_body}");
+
+        // PATCH /nodes/{id}
+        let (patch_status, patch_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}", v2_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "title": "定稿V2", "x": 140.0, "y": 240.0 }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(patch_status, StatusCode::OK);
+        assert_eq!(patch_body["node"]["title"], "定稿V2");
+        assert_eq!(patch_body["node"]["x"], 140.0);
+
+        // DELETE /nodes/{keep_ref}?force=true succeeds, cascades edges, cleans referenceSelection.
+        let (force_del_status, force_del_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v1/agent/canvases/{cid}/nodes/{}?force=true", keep_ref.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(force_del_status, StatusCode::OK, "body={force_del_body}");
+        assert_eq!(force_del_body["deletedNodeId"], keep_ref.id);
+        let final_snap = state.core.database.load_project(&cid).unwrap();
+        assert!(!final_snap.nodes.iter().any(|n| n.id == keep_ref.id));
+        let final_text = final_snap.nodes.iter().find(|n| n.id == text_s1.id).unwrap();
+        assert_eq!(
+            final_text.content["referenceSelection"]["assets"].as_array().unwrap().len(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

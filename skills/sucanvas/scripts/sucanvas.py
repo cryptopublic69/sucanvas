@@ -9,7 +9,9 @@ import json
 import mimetypes
 import os
 import pathlib
+import shutil
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -574,8 +576,247 @@ def cmd_upload(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, 
     return json.loads(resp_bytes.decode("utf-8"))
 
 
+def cmd_replace_asset(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    file_path = pathlib.Path(args.file).expanduser()
+    if not file_path.is_file():
+        raise CliError(f"Replacement file not found: {file_path}")
+    fields: list[tuple[str, str]] = []
+    if args.title is not None:
+        trimmed = args.title.strip()
+        if trimmed:
+            fields.append(("title", trimmed))
+    body, content_type = _build_multipart_body(fields, ("file", file_path))
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    nid = urllib.parse.quote(args.node_id, safe="")
+    _, _, resp_bytes = _http_request(
+        settings,
+        "PUT",
+        f"/v1/agent/canvases/{cid}/nodes/{nid}/asset",
+        raw_body=body,
+        extra_headers={"Content-Type": content_type},
+        timeout=300.0,
+    )
+    return json.loads(resp_bytes.decode("utf-8"))
+
+
+def cmd_replace_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    nid = urllib.parse.quote(args.node_id, safe="")
+    payload: dict[str, Any] = {
+        "targetNodeId": args.target_node_id,
+        "deleteOld": bool(args.delete_old),
+        "preservePosition": bool(args.preserve_position),
+        "force": bool(args.force),
+    }
+    return _http_json(
+        settings,
+        "POST",
+        f"/v1/agent/canvases/{cid}/nodes/{nid}/replace",
+        json_body=payload,
+    )
+
+
+def cmd_delete_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    nid = urllib.parse.quote(args.node_id, safe="")
+    qs = "?force=true" if args.force else ""
+    return _http_json(settings, "DELETE", f"/v1/agent/canvases/{cid}/nodes/{nid}{qs}")
+
+
+def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if args.title is not None:
+        trimmed = args.title.strip()
+        if trimmed:
+            payload["title"] = trimmed
+    if args.x is not None:
+        payload["x"] = args.x
+    if args.y is not None:
+        payload["y"] = args.y
+    if not payload:
+        raise CliError("Specify at least one field to update: --title, --x, or --y.")
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    nid = urllib.parse.quote(args.node_id, safe="")
+    return _http_json(
+        settings,
+        "PATCH",
+        f"/v1/agent/canvases/{cid}/nodes/{nid}",
+        json_body=payload,
+    )
+
+
+def cmd_connect(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    payload: dict[str, Any] = {
+        "sourceNodeId": args.source,
+        "targetNodeId": args.target,
+        "kind": args.kind or "input",
+    }
+    return _http_json(settings, "POST", f"/v1/agent/canvases/{cid}/edges", json_body=payload)
+
+
+def cmd_disconnect(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    eid = urllib.parse.quote(args.edge_id, safe="")
+    return _http_json(settings, "DELETE", f"/v1/agent/canvases/{cid}/edges/{eid}")
+
+
+def cmd_set_inputs(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    input_ids = list(args.input or [])
+    if not input_ids and not args.clear:
+        raise CliError("Pass one or more --input <nodeId> flags, or --clear to empty media inputs.")
+    cid = urllib.parse.quote(args.canvas_id, safe="")
+    nid = urllib.parse.quote(args.node_id, safe="")
+    payload = {
+        "inputNodeIds": input_ids,
+        "preserveTextInputs": not bool(args.no_preserve_text),
+    }
+    return _http_json(
+        settings,
+        "PUT",
+        f"/v1/agent/canvases/{cid}/nodes/{nid}/inputs",
+        json_body=payload,
+    )
+
+
 EXTERNAL_CHANNELS = ("jimeng-cn", "dreamina-jp", "libtv", "lovart")
 ALL_CHANNELS = ("local", "colab", *EXTERNAL_CHANNELS)
+
+
+def _fetch_local_presets(settings: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]]]:
+    try:
+        caps = _http_json(settings, "GET", "/v1/agent/capabilities")
+    except Exception:
+        return None, []
+    local_presets = (caps.get("presets") or {}).get("local") or {}
+    items = [item for item in (local_presets.get("items") or []) if isinstance(item, dict)]
+    default_id = local_presets.get("defaultPresetId")
+    default_name = None
+    for item in items:
+        if item.get("isDefault"):
+            default_name = item.get("name") or item.get("id")
+            break
+    if not default_name and default_id:
+        for item in items:
+            if item.get("id") == default_id:
+                default_name = item.get("name") or item.get("id")
+                break
+    return default_name, items
+
+
+def _find_preset_item(items: list[dict[str, Any]], preset_ref: str | None) -> dict[str, Any] | None:
+    if not preset_ref:
+        return None
+    for item in items:
+        if preset_ref in (item.get("name"), item.get("id")):
+            return item
+    return None
+
+
+def _inspect_mp4_comfy_meta(
+    dest_path: pathlib.Path,
+    expected_preset: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if dest_path.suffix.lower() not in {".mp4", ".mov", ".webm", ".mkv"}:
+        return None
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height",
+                "-show_entries",
+                "format=duration",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                str(dest_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            return None
+        probe = json.loads(proc.stdout)
+    except Exception:
+        return None
+
+    width = None
+    height = None
+    for st in probe.get("streams") or []:
+        if st.get("codec_type") == "video":
+            width = st.get("width")
+            height = st.get("height")
+            break
+    fmt = probe.get("format") or {}
+    duration = None
+    try:
+        if fmt.get("duration") is not None:
+            duration = round(float(fmt["duration"]), 3)
+    except (TypeError, ValueError):
+        pass
+
+    eff_mp = None
+    eff_steps = None
+    eff_unet = None
+    prompt_raw = (fmt.get("tags") or {}).get("prompt")
+    if isinstance(prompt_raw, str) and prompt_raw.strip():
+        try:
+            prompt_graph = json.loads(prompt_raw)
+            if isinstance(prompt_graph, dict):
+                def _sort_key(nid: str) -> tuple[int, str]:
+                    return (int(nid), nid) if nid.isdigit() else (9999999, nid)
+
+                ordered_nodes = [prompt_graph[k] for k in sorted(prompt_graph.keys(), key=_sort_key) if isinstance(prompt_graph[k], dict)]
+                for node in ordered_nodes:
+                    ctype = node.get("class_type", "")
+                    inputs = node.get("inputs") or {}
+                    if eff_mp is None and ctype == "ResolutionSelector" and "megapixels" in inputs:
+                        eff_mp = inputs.get("megapixels")
+                    elif eff_unet is None and ctype == "UNETLoader" and inputs.get("unet_name"):
+                        eff_unet = inputs.get("unet_name")
+                    elif eff_steps is None and ctype == "BasicScheduler" and inputs.get("denoise") == 1.0:
+                        eff_steps = inputs.get("steps")
+        except Exception:
+            pass
+
+    result: dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "durationSeconds": duration,
+        "effectiveMegapixels": eff_mp,
+        "effectiveSteps": eff_steps,
+        "effectiveUnet": eff_unet,
+    }
+
+    if expected_preset:
+        summary = expected_preset.get("summary") or {}
+        exp_mp = summary.get("primaryResolutionMegapixels")
+        exp_steps = summary.get("primaryVideoSteps")
+        exp_unet = summary.get("diffusionModelName")
+        warnings: list[str] = []
+        if exp_mp is not None and eff_mp is not None and float(eff_mp) != float(exp_mp):
+            warnings.append(f"ResolutionSelector megapixels={eff_mp} != expected {exp_mp} (for preset '{expected_preset.get('name')}')")
+        if exp_steps is not None and eff_steps is not None and int(eff_steps) != int(exp_steps):
+            warnings.append(f"Primary steps={eff_steps} != expected {exp_steps} (for preset '{expected_preset.get('name')}')")
+        if exp_unet and eff_unet:
+            exp_base = exp_unet.replace("\\", "/").split("/")[-1].lower()
+            eff_base = str(eff_unet).replace("\\", "/").split("/")[-1].lower()
+            if exp_base != eff_base:
+                warnings.append(f"UNETLoader='{eff_unet}' != expected '{exp_unet}'")
+        result["expectedMegapixels"] = exp_mp
+        result["expectedSteps"] = exp_steps
+        result["expectedUnet"] = exp_unet
+        result["presetMatched"] = len(warnings) == 0
+        if warnings:
+            result["warnings"] = warnings
+    return result
 
 
 def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
@@ -620,6 +861,10 @@ def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, 
         payload["createPromptNode"] = False
     if args.preset:
         payload["preset"] = args.preset
+    elif not is_external and args.channel == "local" and not getattr(args, "keep_node_preset", False):
+        default_preset, _ = _fetch_local_presets(settings)
+        if default_preset:
+            payload["preset"] = default_preset
     if args.workflow_module_id:
         payload["workflowModuleId"] = args.workflow_module_id
     if args.duration is not None:
@@ -705,7 +950,13 @@ def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str
         indices = [idx]
 
     safe_job_dir = _sanitize_local_filename(args.job_id.replace(":", "_"), "job")
+    expected_preset = None
+    if job.get("channel", "local") == "local" and job.get("presetName"):
+        _, local_items = _fetch_local_presets(settings)
+        expected_preset = _find_preset_item(local_items, job.get("presetName"))
+
     downloaded: list[dict[str, Any]] = []
+    verification_warnings: list[str] = []
     for idx in indices:
         out_meta = outputs[idx]
         raw_name = str(out_meta.get("filename") or f"output_{idx}.mp4")
@@ -716,7 +967,10 @@ def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str
             f"/v1/agent/jobs/{jid}/outputs/{idx}",
             dest_path,
         )
-        record = {
+        verification = _inspect_mp4_comfy_meta(dest_path, expected_preset=expected_preset)
+        if verification and verification.get("warnings"):
+            verification_warnings.extend(verification["warnings"])
+        record: dict[str, Any] = {
             "jobId": job.get("jobId", args.job_id),
             "canvasId": job.get("canvasId"),
             "presetName": job.get("presetName"),
@@ -726,6 +980,8 @@ def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str
             "sizeBytes": size_bytes,
             "downloadedAt": _utc_now_iso(),
         }
+        if verification is not None:
+            record["verification"] = verification
         entries = [
             e
             for e in entries
@@ -756,13 +1012,16 @@ def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str
             prune_missing=True,
         )
 
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "jobId": job.get("jobId", args.job_id),
         "downloadDir": str(download_dir),
         "downloaded": downloaded,
         "cleanup": cleanup_result,
     }
+    if verification_warnings:
+        out_payload["warnings"] = verification_warnings
+    return out_payload
 
 
 def cmd_cancel(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
@@ -851,6 +1110,80 @@ def build_parser() -> argparse.ArgumentParser:
     p_upload.add_argument("--y", type=float, help="Optional node Y coordinate")
     p_upload.set_defaults(func=cmd_upload)
 
+    p_rep_asset = sub.add_parser(
+        "replace-asset",
+        help="Replace an existing media node's underlying file in place without changing node ID or edges",
+        parents=[common],
+    )
+    p_rep_asset.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_rep_asset.add_argument("--node-id", required=True, help="Existing media node ID (image/audio/video)")
+    p_rep_asset.add_argument("--file", required=True, help="New local asset file path")
+    p_rep_asset.add_argument("--title", help="Optional updated node title")
+    p_rep_asset.set_defaults(func=cmd_replace_asset)
+
+    p_rep_node = sub.add_parser(
+        "replace-node",
+        help="Atomically rebind outgoing edges from an old node to a target node",
+        parents=[common],
+    )
+    p_rep_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_rep_node.add_argument("--node-id", required=True, help="Old node ID to replace")
+    p_rep_node.add_argument("--target-node-id", required=True, help="Replacement target node ID")
+    p_rep_node.add_argument("--delete-old", action="store_true", help="Delete the old node after rebinding")
+    p_rep_node.add_argument(
+        "--preserve-position",
+        action="store_true",
+        help="Move targetNodeId to the old node's (x, y) coordinates",
+    )
+    p_rep_node.add_argument(
+        "--force",
+        action="store_true",
+        help="Delete old node even if referenced by queued/running jobs",
+    )
+    p_rep_node.set_defaults(func=cmd_replace_node)
+
+    p_del_node = sub.add_parser("delete-node", help="Delete a canvas node and its incident edges", parents=[common])
+    p_del_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_del_node.add_argument("--node-id", required=True, help="Node ID to delete")
+    p_del_node.add_argument("--force", action="store_true", help="Force deletion even if referenced by active jobs")
+    p_del_node.set_defaults(func=cmd_delete_node)
+
+    p_upd_node = sub.add_parser("update-node", help="Update a node's title or coordinates", parents=[common])
+    p_upd_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_upd_node.add_argument("--node-id", required=True, help="Target node ID")
+    p_upd_node.add_argument("--title", help="Updated node title")
+    p_upd_node.add_argument("--x", type=float, help="Updated X coordinate")
+    p_upd_node.add_argument("--y", type=float, help="Updated Y coordinate")
+    p_upd_node.set_defaults(func=cmd_update_node)
+
+    p_connect = sub.add_parser("connect", help="Create an edge between two nodes in a canvas", parents=[common])
+    p_connect.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_connect.add_argument("--source", required=True, help="Source node ID")
+    p_connect.add_argument("--target", required=True, help="Target node ID")
+    p_connect.add_argument("--kind", default="input", help="Edge kind (default: input)")
+    p_connect.set_defaults(func=cmd_connect)
+
+    p_disconnect = sub.add_parser("disconnect", help="Delete an edge from a canvas", parents=[common])
+    p_disconnect.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_disconnect.add_argument("--edge-id", required=True, help="Edge ID to remove")
+    p_disconnect.set_defaults(func=cmd_disconnect)
+
+    p_set_inputs = sub.add_parser(
+        "set-inputs",
+        help="Replace a generation node's ordered media inputs in exact slot order",
+        parents=[common],
+    )
+    p_set_inputs.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_set_inputs.add_argument("--node-id", required=True, help="Target generation node ID")
+    p_set_inputs.add_argument("--input", action="append", help="Input source node ID (repeatable, order preserved)")
+    p_set_inputs.add_argument("--clear", action="store_true", help="Clear all media inputs when no --input is passed")
+    p_set_inputs.add_argument(
+        "--no-preserve-text",
+        action="store_true",
+        help="Also replace existing text input edges instead of preserving them",
+    )
+    p_set_inputs.set_defaults(func=cmd_set_inputs)
+
     p_submit = sub.add_parser("submit", help="Submit async generation job", parents=[common])
     p_submit.add_argument("--canvas-id", help="Existing target canvas ID")
     p_submit.add_argument("--new-canvas", help="Create a new canvas with this name before submitting")
@@ -868,6 +1201,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_submit.add_argument("--no-prompt-node", action="store_true", help="Do not create a prompt node in standalone mode")
     p_submit.add_argument("--preset", help="Preset name or ID for local/colab H3 (discover via `capabilities`)")
+    p_submit.add_argument(
+        "--keep-node-preset",
+        action="store_true",
+        help="When iterating on --source-node-id without --preset, omit preset in payload instead of resolving the server default local preset",
+    )
     p_submit.add_argument(
         "--channel",
         default="local",

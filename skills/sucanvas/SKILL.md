@@ -1,6 +1,6 @@
 ---
 name: sucanvas
-description: Automate SuCanvas Web canvases via its Bearer-authenticated /v1/agent/* API — inspect canvases/nodes, upload top-aligned reference assets, submit/monitor/download/cancel MiniMax H3 (local/Colab) and external Seedance 2.0/2.5 (jimeng-cn, dreamina-jp, libtv, lovart) video jobs, and support upcoming image/media workflows.
+description: Automate SuCanvas Web canvases via its Bearer-authenticated /v1/agent/* API — inspect canvases/nodes, upload top-aligned reference assets, replace/delete/rewire canvas nodes & ordered media inputs, submit/monitor/download/cancel MiniMax H3 (local/Colab) and external Seedance 2.0/2.5 (jimeng-cn, dreamina-jp, libtv, lovart) video jobs.
 ---
 
 # SuCanvas
@@ -37,7 +37,8 @@ Always query capabilities before submitting if the exact preset name, Colab read
 python3 scripts/sucanvas.py capabilities
 ```
 
-- For `local` / `colab` (MiniMax H3): do not guess preset names — pass the exact `name` or `id` returned under `presets.local.items` or `presets.colab.<profile>.items`.
+- For `local` / `colab` (MiniMax H3): **always use the server default preset** (`isDefault: true` / `defaultPresetId` from `capabilities`, e.g., `Cobijada快速预览(Pika)`) unless the user explicitly asks for a different preset. Never guess preset names or silently upgrade to another preset — pass the exact `name` or `id` returned under `presets.local.items` or `presets.colab.<profile>.items`.
+- On `--channel local`, `sucanvas.py submit` automatically queries `capabilities` and injects the default `isDefault: true` preset when `--preset` is omitted (so node iterations do not silently fall back to stale preset metadata without reporting it). Pass `--keep-node-preset` only when explicitly intending to retain an existing node's prior non-default preset.
 - For the 4 external Seedance platforms (`jimeng-cn`, `dreamina-jp`, `libtv`, `lovart`): inspect `externalProviders` (and `channels.<id>`) to verify `ready: true` (`installed` & `loggedIn`), exact `models[].id`, supported `resolutions`, `minDuration`..`maxDuration`, `modes`, media limits (`maxImages`, `maxVideos`, `maxAudios`), and `maxPromptLength` (Seedance 2.0 on Jimeng/Dreamina is capped at 4,000 chars vs 15,000 chars on Seedance 2.5). Do **not** pass `--preset` on external channels; use `--model`, `--resolution`, `--provider-mode`, `--duration`, `--aspect-ratio`, and `--sound` / `--no-sound`. External jobs are auto-confirmed on the server and automatically record `costCredits` on completion.
 
 ### 2. Locate the target canvas
@@ -109,14 +110,38 @@ python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
 - **Never resubmit `submit` after a `wait` timeout** (exit code `2`). Keep polling `status` / `wait` with the same `jobId`.
 - If you must retry an uncertain `submit` network failure, reuse the **exact same `--request-id`** so the server deduplicates it.
 
-### 5. Download completed videos locally
+### 5. Asset Iteration & Canvas Node/Edge Maintenance
+When updating a reference image/audio/video to a revised V2 asset across existing downstream `video-generation` scenes (check `capabilities` `features.assetReplace` / `features.nodeReplace` first):
+1. **Preferred — in-place asset replacement (`replace-asset`)**: keeps the exact node ID, coordinates, and all downstream edge slots (`@图1/@图2/@图3`) untouched:
+   ```bash
+   python3 scripts/sucanvas.py replace-asset --canvas-id "<canvasId>" --node-id "<mediaNodeId>" --file /path/to/ref_v2.png [--title "新标题"]
+   ```
+2. **Swap already-uploaded new node (`replace-node`)**: atomically rebinds all outgoing edges to `<newNodeId>` preserving slot order, moves `<newNodeId>` to the old node's coordinates (`--preserve-position`), migrates `referenceSelection` / `mediaInputOrder` / `frameRoles`, and deletes the old node (`--delete-old`):
+   ```bash
+   python3 scripts/sucanvas.py replace-node --canvas-id "<canvasId>" --node-id "<oldNodeId>" --target-node-id "<newNodeId>" --preserve-position --delete-old
+   ```
+3. **Explicit wiring & cleanup (`set-inputs`, `connect`, `disconnect`, `delete-node`, `update-node`)**:
+   - Reorder or rewire media inputs of a `video-generation` node in exact `@图1/@图2/...` order while keeping connected `text` prompt edges:
+     ```bash
+     python3 scripts/sucanvas.py set-inputs --canvas-id "<canvasId>" --node-id "<genNodeId>" --input "node:..." --input "node:..."
+     ```
+   - Single-edge & node cleanup helpers: `connect`, `disconnect`, `update-node`, and `delete-node` (active `queued`/`running` jobs return `409 Conflict` unless `--force` is explicitly passed).
+4. **Mandatory post-mutation edge verification**: immediately after any `replace-asset`, `replace-node`, or `set-inputs` call, run:
+   ```bash
+   python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>" --kind video-generation
+   ```
+   and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
+
+### 6. Download completed videos locally & verify effective preset
 ```bash
 python3 scripts/sucanvas.py download --job-id "<jobId>"
 ```
 
+For `local` MP4 outputs, `download` automatically runs `ffprobe` (when available) to verify rendered dimensions and embedded ComfyUI `ResolutionSelector.megapixels`, primary `BasicScheduler.steps`, and `UNETLoader` against `job.presetName` (`verification.presetMatched`).
+
 Optionally pass `--auto-cleanup-mb 2048` or `--auto-cleanup-keep 20` (or configure defaults in `config init`) to automatically cap local disk usage after downloading.
 
-### 6. Clean up cached local videos
+### 7. Clean up cached local videos
 Downloaded files are tracked in `<downloadDir>/manifest.json`. `cleanup` only deletes manifest-tracked files strictly inside `<downloadDir>` (never files outside or symlinks). Always preview with `--dry-run` when deleting broadly:
 
 ```bash

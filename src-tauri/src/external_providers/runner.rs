@@ -248,6 +248,25 @@ impl ExternalJobStore {
         .map_err(|e| e.to_string())
     }
 
+    pub fn list_active_for_canvas(
+        &self,
+        canvas_id: &str,
+    ) -> Result<Vec<ExternalVideoJobRecord>, String> {
+        let conn = self.connection.lock().map_err(|_| "外部任务存储锁已损坏".to_owned())?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM external_video_jobs
+                 WHERE canvas_id = ?1 AND status IN ('queued', 'running', 'submitting', 'pending')"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([canvas_id], Self::map_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
     pub fn update(&self, job: &ExternalVideoJobRecord) -> Result<(), String> {
         let conn = self.connection.lock().map_err(|_| "外部任务存储锁已损坏".to_owned())?;
         conn.execute(

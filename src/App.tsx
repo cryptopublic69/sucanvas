@@ -8843,7 +8843,9 @@ function CanvasWorkspace() {
     let unlistenCreated: (() => void) | undefined;
     let unlistenCreatedBatch: (() => void) | undefined;
     let unlistenUpdated: (() => void) | undefined;
+    let unlistenDeleted: (() => void) | undefined;
     let unlistenEdgeCreated: (() => void) | undefined;
+    let unlistenEdgeUpdated: (() => void) | undefined;
     let unlistenEdgeDeleted: (() => void) | undefined;
 
     const load = async () => {
@@ -9068,6 +9070,26 @@ function CanvasWorkspace() {
           }
         });
         if (!mounted) { unlistenUpdated(); return; }
+        unlistenDeleted = await listen<string>("canvas://node-deleted", (event) => {
+          if (!mounted) return;
+          const deletedNodeId = event.payload;
+          setProjects((current) => current.map((project) => {
+            if (!project.nodes.some((node) => node.id === deletedNodeId)) return project;
+            return {
+              ...project,
+              canvas: { ...project.canvas, updatedAt: new Date().toISOString() },
+              nodes: project.nodes.filter((node) => node.id !== deletedNodeId),
+              edges: project.edges.filter(
+                (edge) => edge.sourceNodeId !== deletedNodeId && edge.targetNodeId !== deletedNodeId,
+              ),
+            };
+          }));
+          setNodes((current) => current.filter((node) => node.id !== deletedNodeId));
+          setEdges((current) => current.filter(
+            (edge) => edge.source !== deletedNodeId && edge.target !== deletedNodeId,
+          ));
+        });
+        if (!mounted) { unlistenDeleted(); return; }
         unlistenEdgeCreated = await listen<EdgeRecord>("canvas://edge-created", (event) => {
           if (!mounted) return;
           const record = event.payload;
@@ -9087,6 +9109,26 @@ function CanvasWorkspace() {
           setNotice("内容关系已连接");
         });
         if (!mounted) { unlistenEdgeCreated(); return; }
+        unlistenEdgeUpdated = await listen<EdgeRecord>("canvas://edge-updated", (event) => {
+          if (!mounted) return;
+          const record = event.payload;
+          setProjects((current) => current.map((project) => {
+            if (project.canvas.id !== record.canvasId) return project;
+            const exists = project.edges.some((edge) => edge.id === record.id);
+            return {
+              ...project,
+              edges: exists
+                ? project.edges.map((edge) => edge.id === record.id ? record : edge)
+                : [...project.edges, record],
+            };
+          }));
+          if (activeProjectIdRef.current !== record.canvasId) return;
+          setEdges((current) => current.some((edge) => edge.id === record.id)
+            ? current.map((edge) => edge.id === record.id ? toFlowEdge(record) : edge)
+            : [...current, toFlowEdge(record)]);
+          scheduleContentGraphReconciliation(record.canvasId);
+        });
+        if (!mounted) { unlistenEdgeUpdated(); return; }
         unlistenEdgeDeleted = await listen<string>("canvas://edge-deleted", (event) => {
           if (!mounted) return;
           const edgeId = event.payload;
@@ -9113,7 +9155,9 @@ function CanvasWorkspace() {
       unlistenCreated?.();
       unlistenCreatedBatch?.();
       unlistenUpdated?.();
+      unlistenDeleted?.();
       unlistenEdgeCreated?.();
+      unlistenEdgeUpdated?.();
       unlistenEdgeDeleted?.();
     };
   }, [setEdges, setNodes]);
