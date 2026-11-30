@@ -120,6 +120,10 @@ python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
 
 - **Never resubmit `submit` after a `wait` timeout** (exit code `2`). Keep polling `status` / `wait` with the same `jobId`.
 - If you must retry an uncertain `submit` network failure, reuse the **exact same `--request-id`** so the server deduplicates it.
+- **Large 2K PNG pre-compression for external `jimeng-cn` / `dreamina-jp` jobs**: Seedream/2K PNG plates are often `3.5–4.5 MB` each (with XMP `iTXt` chunks) and can trigger Windows-side upload stalls/timeouts (`code=cli.upload_state_unknown`) when forwarded by `dreamina-canvas.exe`. Before uploading `> 2 MB` reference PNGs for external Seedance jobs, save a clean pixel-identical `JPEG` copy (`quality=95, subsampling=0`, stripping metadata — typically `~0.8–1.0 MB`, ~75–80% smaller) and upload that JPG via `upload --create-node`. (Pure format re-encoding of an already user-approved image does not modify visual content.)
+- **Safe recovery on `code=service.2` or `code=cli.upload_state_unknown` (zero double-billing)**:
+  1. Never blindly resubmit. First verify **all 3 zero-charge guards**: `job.costCredits` is `null`, `job.quoteSummary` is `null`, and (when local `dreamina-canvas` is available) `node ls --type video` confirms no new video node was created on the remote project.
+  2. If `replace-asset` + `standalone` + `--provider-mode auto` returned `service.2`, switch to fresh `upload --create-node` (using lightweight `q=95` JPGs) + `set-inputs` + `--source-node-id` (`node` mode) + explicit `--provider-mode m2v` (still omitting `--preset` and `--sound`/`--no-sound` when `supportsAudioToggle: false`).
 
 ### 5. Asset Iteration & Canvas Node/Edge Maintenance
 When updating a reference image/audio/video to a revised V2 asset across existing downstream `video-generation` scenes (check `capabilities` `features.assetReplace` / `features.nodeReplace` first; `--canvas-id` may be omitted whenever targeting by `--node-id` or `--source`):
