@@ -43,8 +43,8 @@ python3 scripts/sucanvas.py capabilities
 
 ### 2. Locate the target canvas or node directly
 - **Direct Node Targeting by Copied Node ID (preferred when user gives a node ID)**:
-  - Every node in SuCanvas (imported images/audio/video, generated videos/images, prompt/text nodes, notes, video/image generators, folders) displays its `node:...` ID as the **first item** inside its bottom-right `i` info panel with a one-click copy button (`n/a` only if missing).
-  - When the user pastes a node ID (`node:...`) copied from a node's bottom-right `i` icon, immediately inspect it directly instead of scanning all canvases or dumping all nodes:
+  - Every node in SuCanvas displays its `node:...` ID as the **first item** inside its `i` info panel with a one-click copy button (`n/a` only if missing): in the **top-right corner** on `video-generation` / `image-generation` nodes, and in the **bottom-right corner** on imported/generated media, text, note, and folder nodes.
+  - When the user pastes a node ID (`node:...`) copied from a node's `i` icon, immediately inspect it directly instead of scanning all canvases or dumping all nodes:
     ```bash
     python3 scripts/sucanvas.py node --node-id "<nodeId>"
     ```

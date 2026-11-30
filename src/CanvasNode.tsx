@@ -5102,6 +5102,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     && record.content.storyboardReferenceCompiler === true;
   const isGeneratedVideo = record.kind === "generated-video";
   const isFolder = record.kind === "folder";
+  const hasHeaderNodeInfoButton = isVideoGeneration || isImageGeneration;
   const nodeId = normalizeNodeId(record.id);
   const nodeIdDisplay = formatNodeIdDisplay(record.id);
   const hasNodeId = hasCopyableNodeId(record.id);
@@ -5996,14 +5997,17 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
       ? preferredLeft
       : Math.max(viewportPadding, (nodeBounds?.left ?? buttonBounds.left) - panelWidth - 10);
     const alignedBottom = nodeBounds?.bottom ?? buttonBounds.bottom;
+    const preferredTop = hasHeaderNodeInfoButton
+      ? (nodeBounds?.top ?? buttonBounds.top)
+      : alignedBottom - panelHeight;
     const top = Math.max(
       viewportPadding,
-      Math.min(window.innerHeight - panelHeight - viewportPadding, alignedBottom - panelHeight),
+      Math.min(window.innerHeight - panelHeight - viewportPadding, preferredTop),
     );
     setGeneratedInfoPosition((current) => (
       current.left === left && current.top === top ? current : { left, top }
     ));
-  }, [generatedInfoOpen, record.height, record.width, record.x, record.y, viewportTransform]);
+  }, [generatedInfoOpen, hasHeaderNodeInfoButton, record.height, record.width, record.x, record.y, viewportTransform]);
 
   const beginGeneratedInfoMiddlePan = (event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 1) return;
@@ -6824,6 +6828,229 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
         {nodeIdCopied ? <Check size={12} /> : <Copy size={12} />}
       </button>
     </div>
+  );
+
+  const standardNodeInfoPanel = generatedInfoOpen && createPortal(
+    <aside
+      ref={generatedInfoPanelRef}
+      className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
+      aria-label={
+        isImage
+          ? "图片信息"
+          : isAudioAsset
+            ? "音频信息"
+            : isVideoAsset
+              ? "视频信息"
+              : "节点信息"
+      }
+      style={generatedInfoPosition}
+      onPointerDown={beginGeneratedInfoMiddlePan}
+      onPointerMove={moveGeneratedInfoMiddlePan}
+      onPointerUp={endGeneratedInfoMiddlePan}
+      onPointerCancel={endGeneratedInfoMiddlePan}
+      onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
+    >
+      <header>
+        <div>
+          <strong>
+            {isImage
+              ? "图片信息"
+              : isAudioAsset
+                ? "音频信息"
+                : isVideoAsset
+                  ? "视频信息"
+                  : isText
+                    ? "文本信息"
+                    : isNote
+                      ? "便签信息"
+                      : isFolder
+                        ? "文件夹信息"
+                        : "节点信息"}
+          </strong>
+          <span>
+            {isImage
+              ? "本地图片"
+              : isAudioAsset
+                ? "本地音频"
+                : isVideoAsset
+                  ? "本地视频"
+                  : isText
+                    ? (isContentIterationNode ? "内容迭代" : "提示词")
+                    : isNote
+                      ? "便签"
+                      : isVideoGeneration
+                        ? (isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成")
+                        : isImageGeneration
+                          ? "图片生成"
+                          : isFolder
+                            ? "子画布目录"
+                            : record.kind}
+          </span>
+        </div>
+      </header>
+      <section className="generated-video-info-summary">
+        {nodeIdSummaryRow}
+        {isImage && (
+          <>
+            <div className="generated-image-material-note">
+              <span>素材备注</span>
+              <input
+                className="nodrag nowheel"
+                value={materialNoteDraft}
+                placeholder="添加备注，供后续视频生成读取"
+                onPointerDown={(event) => event.stopPropagation()}
+                onFocus={() => setMaterialNoteFocused(true)}
+                onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
+                onBlur={finishMaterialNoteEdit}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    setMaterialNoteDraft(materialNoteFromContent(record.content));
+                    event.currentTarget.blur();
+                  }
+                }}
+                aria-label="图片素材备注"
+                spellCheck={false}
+              />
+            </div>
+            <div>
+              <span>文件名</span>
+              <strong title={originalName}>{originalName || "未记录"}</strong>
+            </div>
+            <div>
+              <span>尺寸</span>
+              <strong>{imageDimensionLabel}</strong>
+            </div>
+          </>
+        )}
+        {isAudioAsset && (
+          <>
+            <div>
+              <span>文件名</span>
+              <strong title={originalName}>{originalName || "未记录"}</strong>
+            </div>
+            <div>
+              <span>来源</span>
+              <strong>{sourceLabel}</strong>
+            </div>
+          </>
+        )}
+        {isVideoAsset && (
+          <>
+            <div>
+              <span>文件名</span>
+              <strong title={originalName}>{originalName || "未记录"}</strong>
+            </div>
+            {naturalWidth && naturalHeight && (
+              <div>
+                <span>尺寸</span>
+                <strong>{imageDimensionLabel}</strong>
+              </div>
+            )}
+            <div>
+              <span>来源</span>
+              <strong>{sourceLabel}</strong>
+            </div>
+          </>
+        )}
+        {(isText || isNote) && (
+          <>
+            <div>
+              <span>标题</span>
+              <strong title={record.title || "未命名"}>{record.title || "未命名"}</strong>
+            </div>
+            <div>
+              <span>{isText && isContentIterationNode ? "版本" : "字数"}</span>
+              <strong>
+                {isText && isContentIterationNode
+                  ? `${promptVersions.length} 个版本`
+                  : `${textDraft.length.toLocaleString()} 字符`}
+              </strong>
+            </div>
+            <div>
+              <span>来源</span>
+              <strong>{sourceLabel}</strong>
+            </div>
+          </>
+        )}
+        {isVideoGeneration && (
+          <>
+            <div>
+              <span>类型</span>
+              <strong>{isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成"}</strong>
+            </div>
+            <div>
+              <span>渠道</span>
+              <strong>{videoChannel}</strong>
+            </div>
+            <div>
+              <span>输入</span>
+              <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
+            </div>
+          </>
+        )}
+        {isImageGeneration && (
+          <>
+            <div>
+              <span>类型</span>
+              <strong>图片生成</strong>
+            </div>
+            <div>
+              <span>输入</span>
+              <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
+            </div>
+          </>
+        )}
+        {isFolder && (
+          <>
+            {folderChildCanvasId && (
+              <div>
+                <span>子画布</span>
+                <strong className="node-info-id-value" title={folderChildCanvasId}>
+                  {folderChildCanvasId}
+                </strong>
+                <button
+                  data-readonly-allow=""
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void copyFolderChildCanvasId();
+                  }}
+                  title={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
+                  aria-label={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
+                >
+                  {childCanvasIdCopied ? <Check size={12} /> : <Copy size={12} />}
+                </button>
+              </div>
+            )}
+            <div>
+              <span>节点数</span>
+              <strong>
+                {typeof record.content.nodeCount === "number"
+                  ? `${record.content.nodeCount} 个节点`
+                  : "子画布"}
+              </strong>
+            </div>
+          </>
+        )}
+        {!isImage && !isAudioAsset && !isVideoAsset && !isText && !isNote && !isVideoGeneration && !isImageGeneration && !isFolder && (
+          <>
+            <div>
+              <span>类型</span>
+              <strong>{record.kind}</strong>
+            </div>
+            <div>
+              <span>来源</span>
+              <strong>{sourceLabel}</strong>
+            </div>
+          </>
+        )}
+      </section>
+    </aside>,
+    document.body,
   );
 
   const copyGeneratedPrompt = () => {
@@ -7842,6 +8069,29 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                 <footer>{informationDraft.length.toLocaleString()} 字符 · 自动保存</footer>
               </aside>
             )}
+          </div>
+        )}
+        {hasHeaderNodeInfoButton && (
+          <div
+            ref={generatedInfoRef}
+            className="nodrag node-header-info-control generated-video-info-control"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              data-readonly-allow=""
+              type="button"
+              className={`node-action node-header-info-button ${generatedInfoOpen ? "is-active" : ""}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setGeneratedInfoOpen((open) => !open);
+              }}
+              title="查看节点信息"
+              aria-label="查看节点信息"
+              aria-expanded={generatedInfoOpen}
+            >
+              <Info size={13} />
+            </button>
+            {standardNodeInfoPanel}
           </div>
         )}
       </header>
@@ -10826,258 +11076,39 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               <Scaling size={14} />
             </button>
           )}
-          <div className="generated-video-actions" aria-label={isImage ? "图片信息操作" : "节点信息操作"}>
-            <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
-              <button data-readonly-allow=""
-                type="button"
-                className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
-                onClick={() => setGeneratedInfoOpen((open) => !open)}
-                title={
-                  isImage
-                    ? "查看图片信息"
-                    : isAudioAsset
-                      ? "查看音频信息"
-                      : isVideoAsset
-                        ? "查看视频信息"
-                        : "查看节点信息"
-                }
-                aria-label={
-                  isImage
-                    ? "查看图片信息"
-                    : isAudioAsset
-                      ? "查看音频信息"
-                      : isVideoAsset
-                        ? "查看视频信息"
-                        : "查看节点信息"
-                }
-                aria-expanded={generatedInfoOpen}
-              >
-                <Info size={13} />
-              </button>
-              {generatedInfoOpen && createPortal(
-              <aside
-                ref={generatedInfoPanelRef}
-                className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
-                aria-label={
-                  isImage
-                    ? "图片信息"
-                    : isAudioAsset
-                      ? "音频信息"
-                      : isVideoAsset
-                        ? "视频信息"
-                        : "节点信息"
-                }
-                style={generatedInfoPosition}
-                onPointerDown={beginGeneratedInfoMiddlePan}
-                onPointerMove={moveGeneratedInfoMiddlePan}
-                onPointerUp={endGeneratedInfoMiddlePan}
-                onPointerCancel={endGeneratedInfoMiddlePan}
-                onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
-              >
-                <header>
-                  <div>
-                    <strong>
-                      {isImage
-                        ? "图片信息"
-                        : isAudioAsset
-                          ? "音频信息"
-                          : isVideoAsset
-                            ? "视频信息"
-                            : isText
-                              ? "文本信息"
-                              : isNote
-                                ? "便签信息"
-                                : isFolder
-                                  ? "文件夹信息"
-                                  : "节点信息"}
-                    </strong>
-                    <span>
-                      {isImage
-                        ? "本地图片"
-                        : isAudioAsset
-                          ? "本地音频"
-                          : isVideoAsset
-                            ? "本地视频"
-                            : isText
-                              ? (isContentIterationNode ? "内容迭代" : "提示词")
-                              : isNote
-                                ? "便签"
-                                : isVideoGeneration
-                                  ? (isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成")
-                                  : isImageGeneration
-                                    ? "图片生成"
-                                    : isFolder
-                                      ? "子画布目录"
-                                      : record.kind}
-                    </span>
-                  </div>
-                </header>
-                <section className="generated-video-info-summary">
-                  {nodeIdSummaryRow}
-                  {isImage && (
-                    <>
-                      <div className="generated-image-material-note">
-                        <span>素材备注</span>
-                        <input
-                          className="nodrag nowheel"
-                          value={materialNoteDraft}
-                          placeholder="添加备注，供后续视频生成读取"
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onFocus={() => setMaterialNoteFocused(true)}
-                          onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
-                          onBlur={finishMaterialNoteEdit}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              event.currentTarget.blur();
-                            } else if (event.key === "Escape") {
-                              event.preventDefault();
-                              setMaterialNoteDraft(materialNoteFromContent(record.content));
-                              event.currentTarget.blur();
-                            }
-                          }}
-                          aria-label="图片素材备注"
-                          spellCheck={false}
-                        />
-                      </div>
-                      <div>
-                        <span>文件名</span>
-                        <strong title={originalName}>{originalName || "未记录"}</strong>
-                      </div>
-                      <div>
-                        <span>尺寸</span>
-                        <strong>{imageDimensionLabel}</strong>
-                      </div>
-                    </>
-                  )}
-                  {isAudioAsset && (
-                    <>
-                      <div>
-                        <span>文件名</span>
-                        <strong title={originalName}>{originalName || "未记录"}</strong>
-                      </div>
-                      <div>
-                        <span>来源</span>
-                        <strong>{sourceLabel}</strong>
-                      </div>
-                    </>
-                  )}
-                  {isVideoAsset && (
-                    <>
-                      <div>
-                        <span>文件名</span>
-                        <strong title={originalName}>{originalName || "未记录"}</strong>
-                      </div>
-                      {naturalWidth && naturalHeight && (
-                        <div>
-                          <span>尺寸</span>
-                          <strong>{imageDimensionLabel}</strong>
-                        </div>
-                      )}
-                      <div>
-                        <span>来源</span>
-                        <strong>{sourceLabel}</strong>
-                      </div>
-                    </>
-                  )}
-                  {(isText || isNote) && (
-                    <>
-                      <div>
-                        <span>标题</span>
-                        <strong title={record.title || "未命名"}>{record.title || "未命名"}</strong>
-                      </div>
-                      <div>
-                        <span>{isText && isContentIterationNode ? "版本" : "字数"}</span>
-                        <strong>
-                          {isText && isContentIterationNode
-                            ? `${promptVersions.length} 个版本`
-                            : `${textDraft.length.toLocaleString()} 字符`}
-                        </strong>
-                      </div>
-                      <div>
-                        <span>来源</span>
-                        <strong>{sourceLabel}</strong>
-                      </div>
-                    </>
-                  )}
-                  {isVideoGeneration && (
-                    <>
-                      <div>
-                        <span>类型</span>
-                        <strong>{isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成"}</strong>
-                      </div>
-                      <div>
-                        <span>渠道</span>
-                        <strong>{videoChannel}</strong>
-                      </div>
-                      <div>
-                        <span>输入</span>
-                        <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
-                      </div>
-                    </>
-                  )}
-                  {isImageGeneration && (
-                    <>
-                      <div>
-                        <span>类型</span>
-                        <strong>图片生成</strong>
-                      </div>
-                      <div>
-                        <span>输入</span>
-                        <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
-                      </div>
-                    </>
-                  )}
-                  {isFolder && (
-                    <>
-                      {folderChildCanvasId && (
-                        <div>
-                          <span>子画布</span>
-                          <strong className="node-info-id-value" title={folderChildCanvasId}>
-                            {folderChildCanvasId}
-                          </strong>
-                          <button
-                            data-readonly-allow=""
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void copyFolderChildCanvasId();
-                            }}
-                            title={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
-                            aria-label={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
-                          >
-                            {childCanvasIdCopied ? <Check size={12} /> : <Copy size={12} />}
-                          </button>
-                        </div>
-                      )}
-                      <div>
-                        <span>节点数</span>
-                        <strong>
-                          {typeof record.content.nodeCount === "number"
-                            ? `${record.content.nodeCount} 个节点`
-                            : "子画布"}
-                        </strong>
-                      </div>
-                    </>
-                  )}
-                  {!isImage && !isAudioAsset && !isVideoAsset && !isText && !isNote && !isVideoGeneration && !isImageGeneration && !isFolder && (
-                    <>
-                      <div>
-                        <span>类型</span>
-                        <strong>{record.kind}</strong>
-                      </div>
-                      <div>
-                        <span>来源</span>
-                        <strong>{sourceLabel}</strong>
-                      </div>
-                    </>
-                  )}
-                </section>
-              </aside>,
-              document.body,
-              )}
+          {!hasHeaderNodeInfoButton && (
+            <div className="generated-video-actions" aria-label={isImage ? "图片信息操作" : "节点信息操作"}>
+              <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
+                <button data-readonly-allow=""
+                  type="button"
+                  className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
+                  onClick={() => setGeneratedInfoOpen((open) => !open)}
+                  title={
+                    isImage
+                      ? "查看图片信息"
+                      : isAudioAsset
+                        ? "查看音频信息"
+                        : isVideoAsset
+                          ? "查看视频信息"
+                          : "查看节点信息"
+                  }
+                  aria-label={
+                    isImage
+                      ? "查看图片信息"
+                      : isAudioAsset
+                        ? "查看音频信息"
+                        : isVideoAsset
+                          ? "查看视频信息"
+                          : "查看节点信息"
+                  }
+                  aria-expanded={generatedInfoOpen}
+                >
+                  <Info size={13} />
+                </button>
+                {standardNodeInfoPanel}
+              </div>
             </div>
-          </div>
+          )}
         </footer>
       )}
       {(isText || isImage || isGeneratedImage || isAudioAsset || isVideoAsset || isVideoGeneration || isImageGeneration || isGeneratedVideo) && !isFolder && (
