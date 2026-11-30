@@ -1617,8 +1617,8 @@ button { color: inherit; }
 @keyframes minimap-video-pulse { 0%, 100% { fill-opacity: 1; } 50% { fill-opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .canvas-minimap-panel .minimap-video-pulse { animation: none; } }
 .canvas-minimap-panel .react-flow__minimap { position: relative; right: auto; bottom: auto; margin: 0 !important; }
-.canvas-minimap-toggle { position: absolute; top: 6px; right: 6px; z-index: 6; display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 25px; height: 25px; padding: 0 6px; color: #bcb5df; background: transparent; border: 0; border-radius: 6px; cursor: pointer; font-size: 11px; white-space: nowrap; }
-.canvas-minimap-toggle.is-collapsed { position: relative; top: auto; right: auto; width: 34px; height: 34px; border-radius: 8px; }
+.canvas-minimap-toggle { position: absolute; right: 6px; bottom: 6px; z-index: 6; display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 25px; height: 25px; padding: 0 6px; color: #bcb5df; background: transparent; border: 0; border-radius: 6px; cursor: pointer; font-size: 11px; white-space: nowrap; }
+.canvas-minimap-toggle.is-collapsed { position: relative; right: auto; bottom: auto; width: 34px; height: 34px; border-radius: 8px; }
 .canvas-minimap-toggle:hover { color: #fff; background: #34304e; }
 .canvas-minimap-toggle:focus-visible { outline: 2px solid #8b7cf6; outline-offset: 2px; }
 :root[data-theme="light"] .canvas-minimap-toggle { color: #675db0; }
