@@ -13,7 +13,7 @@ import unittest
 CLI_PATH = (
     pathlib.Path(__file__).resolve().parent.parent
     / "skills"
-    / "sucanvas"
+    / "sucanvas-skill"
     / "scripts"
     / "sucanvas.py"
 )

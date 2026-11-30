@@ -1,9 +1,9 @@
 ---
-name: sucanvas
+name: sucanvas-skill
 description: Automate SuCanvas Web canvases via its Bearer-authenticated /v1/agent/* API — inspect canvases or directly target nodes by copied node ID, upload top-aligned reference assets, replace/delete/rewire canvas nodes & ordered media inputs, submit/monitor/download/cancel MiniMax H3 (local/Colab) and external Seedance 2.0/2.5 (jimeng-cn, dreamina-jp, libtv, lovart) video jobs.
 ---
 
-# SuCanvas
+# SuCanvas Skill
 
 Drive SuCanvas Web automation through the bundled zero-dependency CLI (`scripts/sucanvas.py`) so assets and generated outputs land directly as playable, top-aligned nodes inside SuCanvas Web canvases and can also be downloaded locally.
 
