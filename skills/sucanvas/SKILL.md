@@ -1,6 +1,6 @@
 ---
 name: sucanvas
-description: Automate SuCanvas Web canvases via its Bearer-authenticated /v1/agent/* API — inspect canvases/nodes, upload top-aligned reference assets, replace/delete/rewire canvas nodes & ordered media inputs, submit/monitor/download/cancel MiniMax H3 (local/Colab) and external Seedance 2.0/2.5 (jimeng-cn, dreamina-jp, libtv, lovart) video jobs.
+description: Automate SuCanvas Web canvases via its Bearer-authenticated /v1/agent/* API — inspect canvases or directly target nodes by copied node ID, upload top-aligned reference assets, replace/delete/rewire canvas nodes & ordered media inputs, submit/monitor/download/cancel MiniMax H3 (local/Colab) and external Seedance 2.0/2.5 (jimeng-cn, dreamina-jp, libtv, lovart) video jobs.
 ---
 
 # SuCanvas
@@ -41,11 +41,22 @@ python3 scripts/sucanvas.py capabilities
 - On `--channel local`, `sucanvas.py submit` automatically queries `capabilities` and injects the default `isDefault: true` preset when `--preset` is omitted (so node iterations do not silently fall back to stale preset metadata without reporting it). Pass `--keep-node-preset` only when explicitly intending to retain an existing node's prior non-default preset.
 - For the 4 external Seedance platforms (`jimeng-cn`, `dreamina-jp`, `libtv`, `lovart`): inspect `externalProviders` (and `channels.<id>`) to verify `ready: true` (`installed` & `loggedIn`), exact `models[].id`, supported `resolutions`, `minDuration`..`maxDuration`, `modes`, media limits (`maxImages`, `maxVideos`, `maxAudios`), and `maxPromptLength` (Seedance 2.0 on Jimeng/Dreamina is capped at 4,000 chars vs 15,000 chars on Seedance 2.5). Do **not** pass `--preset` on external channels; use `--model`, `--resolution`, `--provider-mode`, `--duration`, `--aspect-ratio`, and `--sound` / `--no-sound`. External jobs are auto-confirmed on the server and automatically record `costCredits` on completion.
 
-### 2. Locate the target canvas
-- If the user provides a `canvasId` (copied from the `i` icon on a SuCanvas project card or canvas header), use `--canvas-id "<id>"`.
-- Otherwise, search existing canvases or create a new one:
-  - List: `python3 scripts/sucanvas.py canvases --query "关键词"`
-  - Or pass `--new-canvas "新画布名称"` directly to `submit`.
+### 2. Locate the target canvas or node directly
+- **Direct Node Targeting by Copied Node ID (preferred when user gives a node ID)**:
+  - Every node in SuCanvas (imported images/audio/video, generated videos/images, prompt/text nodes, notes, video/image generators, folders) displays its `node:...` ID as the **first item** inside its bottom-right `i` info panel with a one-click copy button (`n/a` only if missing).
+  - When the user pastes a node ID (`node:...`) copied from a node's bottom-right `i` icon, immediately inspect it directly instead of scanning all canvases or dumping all nodes:
+    ```bash
+    python3 scripts/sucanvas.py node --node-id "<nodeId>"
+    ```
+  - `node` returns `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` so you immediately know its `canvasId`, `kind`, `materialNote`, `sourceGeneratorId`, and connected upstream/downstream nodes (e.g., tracing a `generated-video` back to its `video-generation` and `text` nodes).
+  - When operating directly on a copied `node:...` ID, `--canvas-id` is optional on `node`, `submit --source-node-id`, `replace-asset`, `replace-node`, `delete-node`, `update-node`, `set-inputs`, `connect`, and `upload --create-node --anchor-node-id` (the CLI automatically resolves `canvasId` via `GET /v1/agent/nodes/{nodeId}`).
+  - If a node displays `n/a`, do not pass `"n/a"` as an ID; fall back to `nodes --canvas-id "<canvasId>"` to locate it.
+- **Otherwise, locate by canvas**:
+  - If the user provides a `canvasId` (copied from the `i` icon on a SuCanvas project card or canvas header), use `--canvas-id "<id>"`.
+  - Or search existing canvases / create a new one:
+    - List: `python3 scripts/sucanvas.py canvases --query "关键词"`
+    - List all nodes in a canvas: `python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>"` (or filter by `--node-id "<nodeId>"` / `--kind <kind>`)
+    - Or pass `--new-canvas "新画布名称"` directly to `submit`.
 
 ### 3. Choose the entry mode
 - **New scene / standalone (`mode=standalone`)**:
@@ -111,26 +122,26 @@ python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
 - If you must retry an uncertain `submit` network failure, reuse the **exact same `--request-id`** so the server deduplicates it.
 
 ### 5. Asset Iteration & Canvas Node/Edge Maintenance
-When updating a reference image/audio/video to a revised V2 asset across existing downstream `video-generation` scenes (check `capabilities` `features.assetReplace` / `features.nodeReplace` first):
+When updating a reference image/audio/video to a revised V2 asset across existing downstream `video-generation` scenes (check `capabilities` `features.assetReplace` / `features.nodeReplace` first; `--canvas-id` may be omitted whenever targeting by `--node-id` or `--source`):
 1. **Preferred — in-place asset replacement (`replace-asset`)**: keeps the exact node ID, coordinates, and all downstream edge slots (`@图1/@图2/@图3`) untouched:
    ```bash
-   python3 scripts/sucanvas.py replace-asset --canvas-id "<canvasId>" --node-id "<mediaNodeId>" --file /path/to/ref_v2.png [--title "新标题"]
+   python3 scripts/sucanvas.py replace-asset --node-id "<mediaNodeId>" --file /path/to/ref_v2.png [--title "新标题"]
    ```
 2. **Swap already-uploaded new node (`replace-node`)**: atomically rebinds all outgoing edges to `<newNodeId>` preserving slot order, moves `<newNodeId>` to the old node's coordinates (`--preserve-position`), migrates `referenceSelection` / `mediaInputOrder` / `frameRoles`, and deletes the old node (`--delete-old`):
    ```bash
-   python3 scripts/sucanvas.py replace-node --canvas-id "<canvasId>" --node-id "<oldNodeId>" --target-node-id "<newNodeId>" --preserve-position --delete-old
+   python3 scripts/sucanvas.py replace-node --node-id "<oldNodeId>" --target-node-id "<newNodeId>" --preserve-position --delete-old
    ```
 3. **Explicit wiring & cleanup (`set-inputs`, `connect`, `disconnect`, `delete-node`, `update-node`)**:
    - Reorder or rewire media inputs of a `video-generation` node in exact `@图1/@图2/...` order while keeping connected `text` prompt edges:
      ```bash
-     python3 scripts/sucanvas.py set-inputs --canvas-id "<canvasId>" --node-id "<genNodeId>" --input "node:..." --input "node:..."
+     python3 scripts/sucanvas.py set-inputs --node-id "<genNodeId>" --input "node:..." --input "node:..."
      ```
    - Single-edge & node cleanup helpers: `connect`, `disconnect`, `update-node`, and `delete-node` (active `queued`/`running` jobs return `409 Conflict` unless `--force` is explicitly passed).
 4. **Mandatory post-mutation edge verification**: immediately after any `replace-asset`, `replace-node`, or `set-inputs` call, run:
    ```bash
-   python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>" --kind video-generation
+   python3 scripts/sucanvas.py node --node-id "<genNodeId>"
    ```
-   and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
+   (or `nodes --canvas-id "<canvasId>" --kind video-generation`) and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
 
 ### 6. Download completed videos locally & verify effective preset
 ```bash

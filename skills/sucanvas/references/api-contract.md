@@ -8,7 +8,7 @@ All endpoints require `Authorization: Bearer <token>` (from SuCanvas Web `data/w
 `GET /v1/agent/capabilities`
 
 Returns:
-- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true }` (use for capability detection before invoking canvas mutation commands)
+- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true }` (use for capability detection before invoking canvas mutation or node lookup commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured }`
 - `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, samplerOptions, error }`
@@ -24,13 +24,17 @@ Returns:
   - Body: `{ "name": "Canvas Name", "shared": false, "requestId": "stable-id" }`
   - Returns `201 Created` (or `200 OK` on idempotent retry) with `{ ok, created, canvas }`.
 
-### 3. Inspect canvas nodes
-`GET /v1/agent/canvases/{canvasId}/nodes?kind=<optional-kind>`
-
-Returns `{ ok, canvas, nodes, edges }`:
-- `text` nodes include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `versionCount`, `generationOptions`, `referenceSelection`.
-- `video-generation` nodes include `workflowModuleId`, `generationMode`, `generationChannel`, `presetId`, `presetName`, `aspectRatio`, `durationSeconds`, `incomingNodeIds` (ordered by `edges.created_at ASC`).
-- Media nodes (`image`, `audio`, `video`, `generated-video`) include `originalName`, `assetPath`, `videoUrl`.
+### 3. Inspect canvas nodes & direct node lookup
+- `GET /v1/agent/nodes/{nodeId}`: resolves any node across all canvases by its copied `node:...` ID without requiring `canvasId`.
+- `GET /v1/agent/canvases/{canvasId}/nodes/{nodeId}`: resolves a specific node inside `canvasId` (`404` if not in that canvas).
+  - Both single-node endpoints reject empty or `"n/a"` IDs with `400 Bad Request` and missing nodes with `404 Not Found`.
+  - Both return `200 OK` `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` (where `relatedNodes` contains summarized immediate neighbor nodes plus `sourceGeneratorId` if present).
+- `GET /v1/agent/canvases/{canvasId}/nodes?kind=<optional-kind>&nodeId=<optional-node-id>`:
+  - Returns `{ ok, canvas, nodes, edges }`:
+  - Every summarized node includes `id`, `canvasId`, `kind`, `title`, `x`, `y`, `width`, `height`, `status`, `incomingNodeIds` (ordered by `edges.created_at ASC`), and `outgoingNodeIds`.
+  - `text` nodes also include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `versionCount`, `generationOptions`, `referenceSelection`.
+  - `video-generation` nodes also include `workflowModuleId`, `generationMode`, `generationChannel`, `presetId`, `presetName`, `aspectRatio`, `durationSeconds`.
+  - Media, generated, and folder nodes (`image`, `audio`, `video`, `generated-image`, `generated-video`, `folder`, etc.) also include `originalName`, `assetPath`, `videoUrl`, `sourceGeneratorId`, `materialNote`, `childCanvasId`, `externalProvider`, `externalModelId`, `externalModelLabel`, `costCredits`, `generationPlaceholder`.
 
 ### 4. Upload reference assets
 `POST /v1/agent/assets` (`multipart/form-data`)

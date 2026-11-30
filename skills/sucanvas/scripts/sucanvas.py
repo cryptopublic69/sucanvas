@@ -275,6 +275,38 @@ def _read_utf8_file(path_str: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
+def _validate_node_id(raw: str | None, flag: str = "--node-id") -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() == "n/a":
+        raise CliError(
+            f"Invalid {flag}: node ID is empty or 'n/a'. "
+            "If a node shows 'n/a', run `nodes --canvas-id <canvasId>` to inspect its persisted ID."
+        )
+    return cleaned
+
+
+def _resolve_canvas_id_for_node(settings: dict[str, Any], node_id: str) -> str:
+    nid = urllib.parse.quote(_validate_node_id(node_id), safe="")
+    resp = _http_json(settings, "GET", f"/v1/agent/nodes/{nid}")
+    canvas_id = resp.get("canvasId")
+    if not canvas_id and isinstance(resp.get("canvas"), dict):
+        canvas_id = resp["canvas"].get("id")
+    if not isinstance(canvas_id, str) or not canvas_id.strip():
+        raise CliError(f"Could not determine canvasId for node {node_id!r}.")
+    return canvas_id.strip()
+
+
+def _resolve_or_require_canvas_id(
+    settings: dict[str, Any],
+    canvas_id: str | None,
+    node_id: str,
+    flag: str = "--node-id",
+) -> str:
+    if canvas_id and canvas_id.strip():
+        return canvas_id.strip()
+    return _resolve_canvas_id_for_node(settings, _validate_node_id(node_id, flag))
+
+
 def _parse_image_spec(spec: str) -> dict[str, Any]:
     raw = spec.strip()
     if not raw:
@@ -285,6 +317,7 @@ def _parse_image_spec(spec: str) -> dict[str, Any]:
             role = candidate[1:]
             raw = raw[: -len(candidate)]
             break
+    raw = _validate_node_id(raw, "--image")
     if not raw.startswith("node:"):
         raise CliError(
             f"Invalid --image reference {spec!r}: must be a canvas node ID starting with 'node:' "
@@ -298,9 +331,7 @@ def _parse_image_spec(spec: str) -> dict[str, Any]:
 
 
 def _parse_media_spec(spec: str, kind: str = "media") -> dict[str, Any]:
-    raw = spec.strip()
-    if not raw:
-        raise CliError(f"{kind.capitalize()} reference cannot be empty.")
+    raw = _validate_node_id(spec, f"--{kind}")
     if not raw.startswith("node:"):
         raise CliError(
             f"Invalid --{kind} reference {spec!r}: must be a canvas node ID starting with 'node:'. "
@@ -542,24 +573,48 @@ def cmd_create_canvas(args: argparse.Namespace, settings: dict[str, Any]) -> dic
 
 
 def cmd_nodes(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    qs = f"?{urllib.parse.urlencode({'kind': args.kind})}" if args.kind else ""
+    params: dict[str, str] = {}
+    if args.kind:
+        params["kind"] = args.kind
+    if args.node_id:
+        params["nodeId"] = _validate_node_id(args.node_id)
+    qs = f"?{urllib.parse.urlencode(params)}" if params else ""
     cid = urllib.parse.quote(args.canvas_id, safe="")
     return _http_json(settings, "GET", f"/v1/agent/canvases/{cid}/nodes{qs}")
+
+
+def cmd_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    node_id = _validate_node_id(args.node_id)
+    nid = urllib.parse.quote(node_id, safe="")
+    if args.canvas_id and args.canvas_id.strip():
+        cid = urllib.parse.quote(args.canvas_id.strip(), safe="")
+        return _http_json(settings, "GET", f"/v1/agent/canvases/{cid}/nodes/{nid}")
+    return _http_json(settings, "GET", f"/v1/agent/nodes/{nid}")
 
 
 def cmd_upload(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
     file_path = pathlib.Path(args.file).expanduser()
     if not file_path.is_file():
         raise CliError(f"Upload file not found: {file_path}")
+    canvas_id = args.canvas_id.strip() if args.canvas_id else ""
+    anchor_node_id = (
+        _validate_node_id(args.anchor_node_id, "--anchor-node-id")
+        if args.anchor_node_id
+        else None
+    )
+    if args.create_node and not canvas_id:
+        if anchor_node_id:
+            canvas_id = _resolve_canvas_id_for_node(settings, anchor_node_id)
+        else:
+            raise CliError("--create-node requires --canvas-id (or --anchor-node-id)")
+
     fields: list[tuple[str, str]] = []
-    if args.canvas_id:
-        fields.append(("canvasId", args.canvas_id))
+    if canvas_id:
+        fields.append(("canvasId", canvas_id))
     if args.create_node:
-        if not args.canvas_id:
-            raise CliError("--create-node requires --canvas-id")
         fields.append(("createNode", "true"))
-    if args.anchor_node_id:
-        fields.append(("anchorNodeId", args.anchor_node_id))
+    if anchor_node_id:
+        fields.append(("anchorNodeId", anchor_node_id))
     if args.x is not None:
         fields.append(("x", str(args.x)))
     if args.y is not None:
@@ -580,14 +635,16 @@ def cmd_replace_asset(args: argparse.Namespace, settings: dict[str, Any]) -> dic
     file_path = pathlib.Path(args.file).expanduser()
     if not file_path.is_file():
         raise CliError(f"Replacement file not found: {file_path}")
+    node_id = _validate_node_id(args.node_id)
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
     fields: list[tuple[str, str]] = []
     if args.title is not None:
         trimmed = args.title.strip()
         if trimmed:
             fields.append(("title", trimmed))
     body, content_type = _build_multipart_body(fields, ("file", file_path))
-    cid = urllib.parse.quote(args.canvas_id, safe="")
-    nid = urllib.parse.quote(args.node_id, safe="")
+    cid = urllib.parse.quote(canvas_id, safe="")
+    nid = urllib.parse.quote(node_id, safe="")
     _, _, resp_bytes = _http_request(
         settings,
         "PUT",
@@ -600,10 +657,13 @@ def cmd_replace_asset(args: argparse.Namespace, settings: dict[str, Any]) -> dic
 
 
 def cmd_replace_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    cid = urllib.parse.quote(args.canvas_id, safe="")
-    nid = urllib.parse.quote(args.node_id, safe="")
+    node_id = _validate_node_id(args.node_id)
+    target_node_id = _validate_node_id(args.target_node_id, "--target-node-id")
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
+    cid = urllib.parse.quote(canvas_id, safe="")
+    nid = urllib.parse.quote(node_id, safe="")
     payload: dict[str, Any] = {
-        "targetNodeId": args.target_node_id,
+        "targetNodeId": target_node_id,
         "deleteOld": bool(args.delete_old),
         "preservePosition": bool(args.preserve_position),
         "force": bool(args.force),
@@ -617,13 +677,16 @@ def cmd_replace_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict
 
 
 def cmd_delete_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    cid = urllib.parse.quote(args.canvas_id, safe="")
-    nid = urllib.parse.quote(args.node_id, safe="")
+    node_id = _validate_node_id(args.node_id)
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
+    cid = urllib.parse.quote(canvas_id, safe="")
+    nid = urllib.parse.quote(node_id, safe="")
     qs = "?force=true" if args.force else ""
     return _http_json(settings, "DELETE", f"/v1/agent/canvases/{cid}/nodes/{nid}{qs}")
 
 
 def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    node_id = _validate_node_id(args.node_id)
     payload: dict[str, Any] = {}
     if args.title is not None:
         trimmed = args.title.strip()
@@ -635,8 +698,9 @@ def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[
         payload["y"] = args.y
     if not payload:
         raise CliError("Specify at least one field to update: --title, --x, or --y.")
-    cid = urllib.parse.quote(args.canvas_id, safe="")
-    nid = urllib.parse.quote(args.node_id, safe="")
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
+    cid = urllib.parse.quote(canvas_id, safe="")
+    nid = urllib.parse.quote(node_id, safe="")
     return _http_json(
         settings,
         "PATCH",
@@ -646,10 +710,13 @@ def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[
 
 
 def cmd_connect(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    cid = urllib.parse.quote(args.canvas_id, safe="")
+    source = _validate_node_id(args.source, "--source")
+    target = _validate_node_id(args.target, "--target")
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, source, "--source")
+    cid = urllib.parse.quote(canvas_id, safe="")
     payload: dict[str, Any] = {
-        "sourceNodeId": args.source,
-        "targetNodeId": args.target,
+        "sourceNodeId": source,
+        "targetNodeId": target,
         "kind": args.kind or "input",
     }
     return _http_json(settings, "POST", f"/v1/agent/canvases/{cid}/edges", json_body=payload)
@@ -662,11 +729,13 @@ def cmd_disconnect(args: argparse.Namespace, settings: dict[str, Any]) -> dict[s
 
 
 def cmd_set_inputs(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    input_ids = list(args.input or [])
+    node_id = _validate_node_id(args.node_id)
+    input_ids = [_validate_node_id(item, "--input") for item in (args.input or [])]
     if not input_ids and not args.clear:
         raise CliError("Pass one or more --input <nodeId> flags, or --clear to empty media inputs.")
-    cid = urllib.parse.quote(args.canvas_id, safe="")
-    nid = urllib.parse.quote(args.node_id, safe="")
+    canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
+    cid = urllib.parse.quote(canvas_id, safe="")
+    nid = urllib.parse.quote(node_id, safe="")
     payload = {
         "inputNodeIds": input_ids,
         "preserveTextInputs": not bool(args.no_preserve_text),
@@ -820,8 +889,20 @@ def _inspect_mp4_comfy_meta(
 
 
 def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
-    if bool(args.canvas_id) == bool(args.new_canvas):
-        raise CliError("Specify exactly one of --canvas-id or --new-canvas.")
+    if args.canvas_id and args.new_canvas:
+        raise CliError("Specify only one of --canvas-id or --new-canvas.")
+
+    source_node_id = (
+        _validate_node_id(args.source_node_id, "--source-node-id")
+        if args.source_node_id
+        else None
+    )
+    canvas_id = args.canvas_id.strip() if args.canvas_id else ""
+    if not canvas_id and not args.new_canvas:
+        if source_node_id:
+            canvas_id = _resolve_canvas_id_for_node(settings, source_node_id)
+        else:
+            raise CliError("Specify --canvas-id, --new-canvas, or --source-node-id.")
 
     is_external = args.channel in EXTERNAL_CHANNELS
     payload: dict[str, Any] = {
@@ -829,17 +910,17 @@ def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, 
         "kind": "external-video" if is_external else "h3-video",
         "channel": args.channel,
     }
-    if args.canvas_id:
-        payload["canvasId"] = args.canvas_id
+    if canvas_id:
+        payload["canvasId"] = canvas_id
     else:
         payload["createCanvas"] = {
             "name": args.new_canvas,
             "shared": bool(args.new_canvas_shared),
         }
 
-    if args.source_node_id:
+    if source_node_id:
         payload["mode"] = "node"
-        payload["sourceNodeId"] = args.source_node_id
+        payload["sourceNodeId"] = source_node_id
     else:
         payload["mode"] = "standalone"
 
@@ -1096,11 +1177,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodes = sub.add_parser("nodes", help="Inspect nodes in a canvas", parents=[common])
     p_nodes.add_argument("--canvas-id", required=True, help="Target canvas ID")
     p_nodes.add_argument("--kind", help="Optional node kind filter (text, video-generation, image, ...)")
+    p_nodes.add_argument("--node-id", help="Optional exact node ID filter")
     p_nodes.set_defaults(func=cmd_nodes)
+
+    p_node = sub.add_parser("node", help="Inspect a single node by ID (auto-resolves canvas)", parents=[common])
+    p_node.add_argument("--node-id", required=True, help="Target node ID")
+    p_node.add_argument("--canvas-id", help="Optional canvas ID to verify membership")
+    p_node.set_defaults(func=cmd_node)
 
     p_upload = sub.add_parser("upload", help="Upload reference image/audio/video asset", parents=[common])
     p_upload.add_argument("--file", required=True, help="Local asset file path")
-    p_upload.add_argument("--canvas-id", help="Canvas ID (required when --create-node)")
+    p_upload.add_argument("--canvas-id", help="Canvas ID (auto-resolved from --anchor-node-id when omitted)")
     p_upload.add_argument("--create-node", action="store_true", help="Also create a canvas node")
     p_upload.add_argument(
         "--anchor-node-id",
@@ -1115,7 +1202,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replace an existing media node's underlying file in place without changing node ID or edges",
         parents=[common],
     )
-    p_rep_asset.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_rep_asset.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_rep_asset.add_argument("--node-id", required=True, help="Existing media node ID (image/audio/video)")
     p_rep_asset.add_argument("--file", required=True, help="New local asset file path")
     p_rep_asset.add_argument("--title", help="Optional updated node title")
@@ -1126,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Atomically rebind outgoing edges from an old node to a target node",
         parents=[common],
     )
-    p_rep_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_rep_node.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_rep_node.add_argument("--node-id", required=True, help="Old node ID to replace")
     p_rep_node.add_argument("--target-node-id", required=True, help="Replacement target node ID")
     p_rep_node.add_argument("--delete-old", action="store_true", help="Delete the old node after rebinding")
@@ -1143,13 +1230,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep_node.set_defaults(func=cmd_replace_node)
 
     p_del_node = sub.add_parser("delete-node", help="Delete a canvas node and its incident edges", parents=[common])
-    p_del_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_del_node.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_del_node.add_argument("--node-id", required=True, help="Node ID to delete")
     p_del_node.add_argument("--force", action="store_true", help="Force deletion even if referenced by active jobs")
     p_del_node.set_defaults(func=cmd_delete_node)
 
     p_upd_node = sub.add_parser("update-node", help="Update a node's title or coordinates", parents=[common])
-    p_upd_node.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_upd_node.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_upd_node.add_argument("--node-id", required=True, help="Target node ID")
     p_upd_node.add_argument("--title", help="Updated node title")
     p_upd_node.add_argument("--x", type=float, help="Updated X coordinate")
@@ -1157,7 +1244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd_node.set_defaults(func=cmd_update_node)
 
     p_connect = sub.add_parser("connect", help="Create an edge between two nodes in a canvas", parents=[common])
-    p_connect.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_connect.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --source when omitted)")
     p_connect.add_argument("--source", required=True, help="Source node ID")
     p_connect.add_argument("--target", required=True, help="Target node ID")
     p_connect.add_argument("--kind", default="input", help="Edge kind (default: input)")
@@ -1173,7 +1260,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replace a generation node's ordered media inputs in exact slot order",
         parents=[common],
     )
-    p_set_inputs.add_argument("--canvas-id", required=True, help="Target canvas ID")
+    p_set_inputs.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_set_inputs.add_argument("--node-id", required=True, help="Target generation node ID")
     p_set_inputs.add_argument("--input", action="append", help="Input source node ID (repeatable, order preserved)")
     p_set_inputs.add_argument("--clear", action="store_true", help="Clear all media inputs when no --input is passed")

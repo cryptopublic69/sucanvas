@@ -34,6 +34,8 @@ import {
   generatedImageNodeHeight,
 } from "./media/generatedImageLayout";
 import { isGeneratorResult, latestByCreation } from "./canvas/generatorResults";
+import { copyCanvasIdText } from "./canvas/CanvasIdBadge";
+import { formatNodeIdDisplay, hasCopyableNodeId, normalizeNodeId } from "./canvas/nodeId";
 import { videoDurationAspectLabel, videoElapsedWithDuration } from "./video/videoDurationLabel";
 import { Settings as PresetSettingsIcon } from "lucide-react";
 import { useDropdownWheel } from "./useDropdownWheel";
@@ -4942,6 +4944,10 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   });
   const [generatedInfoPosition, setGeneratedInfoPosition] = useState({ left: 16, top: 16 });
   const [generatedInfoPanning, setGeneratedInfoPanning] = useState(false);
+  const [nodeIdCopied, setNodeIdCopied] = useState(false);
+  const [childCanvasIdCopied, setChildCanvasIdCopied] = useState(false);
+  const nodeIdCopyTimerRef = useRef<number | null>(null);
+  const childCanvasIdCopyTimerRef = useRef<number | null>(null);
   const [imageResizeDialogOpen, setImageResizeDialogOpen] = useState(false);
   const [imageResizeDraft, setImageResizeDraft] = useState(() => String(imageResizeDefaultFromStorage()));
   const [imageResizeError, setImageResizeError] = useState("");
@@ -5096,6 +5102,12 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     && record.content.storyboardReferenceCompiler === true;
   const isGeneratedVideo = record.kind === "generated-video";
   const isFolder = record.kind === "folder";
+  const nodeId = normalizeNodeId(record.id);
+  const nodeIdDisplay = formatNodeIdDisplay(record.id);
+  const hasNodeId = hasCopyableNodeId(record.id);
+  const folderChildCanvasId = isFolder && typeof record.content.childCanvasId === "string"
+    ? record.content.childCanvasId.trim()
+    : "";
   const sourceLabel = record.source === "manual"
     ? "手动创建"
     : record.source === "image-resize"
@@ -5939,6 +5951,25 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   }, [textInformationOpen]);
 
   useEffect(() => {
+    return () => {
+      if (nodeIdCopyTimerRef.current !== null) {
+        window.clearTimeout(nodeIdCopyTimerRef.current);
+      }
+      if (childCanvasIdCopyTimerRef.current !== null) {
+        window.clearTimeout(childCanvasIdCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setNodeIdCopied(false);
+  }, [nodeId]);
+
+  useEffect(() => {
+    setChildCanvasIdCopied(false);
+  }, [folderChildCanvasId]);
+
+  useEffect(() => {
     if (!generatedInfoOpen) return;
     const closeOnOutsidePointerDown = (event: PointerEvent) => {
       if (event.button !== 0) return;
@@ -5956,9 +5987,14 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     const buttonBounds = generatedInfoRef.current?.getBoundingClientRect();
     if (!buttonBounds) return;
     const nodeBounds = generatedInfoRef.current?.closest(".canvas-node")?.getBoundingClientRect();
-    const panelHeight = generatedInfoPanelRef.current?.getBoundingClientRect().height ?? 520;
+    const panelRect = generatedInfoPanelRef.current?.getBoundingClientRect();
+    const panelWidth = panelRect?.width ?? 286;
+    const panelHeight = panelRect?.height ?? 520;
     const viewportPadding = 16;
-    const left = buttonBounds.right + 10;
+    const preferredLeft = buttonBounds.right + 10;
+    const left = preferredLeft + panelWidth + viewportPadding <= window.innerWidth
+      ? preferredLeft
+      : Math.max(viewportPadding, (nodeBounds?.left ?? buttonBounds.left) - panelWidth - 10);
     const alignedBottom = nodeBounds?.bottom ?? buttonBounds.bottom;
     const top = Math.max(
       viewportPadding,
@@ -6727,6 +6763,68 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1200);
   };
+
+  const copyPanelIdentifier = async (
+    value: string,
+    setFlag: (copiedValue: boolean) => void,
+    timerRef: { current: number | null },
+    successMessage: string,
+    failureMessage: string,
+  ) => {
+    if (!value) return;
+    const result = await copyCanvasIdText(value);
+    if (result.ok) {
+      setFlag(true);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => setFlag(false), 1200);
+      onNotice(successMessage);
+    } else {
+      onNotice(failureMessage);
+    }
+  };
+
+  const copyNodeId = () => copyPanelIdentifier(
+    nodeId,
+    setNodeIdCopied,
+    nodeIdCopyTimerRef,
+    "节点 ID 已复制",
+    "复制失败，请手动选择节点 ID",
+  );
+
+  const copyFolderChildCanvasId = () => copyPanelIdentifier(
+    folderChildCanvasId,
+    setChildCanvasIdCopied,
+    childCanvasIdCopyTimerRef,
+    "子画布 ID 已复制",
+    "复制失败，请手动选择子画布 ID",
+  );
+
+  const nodeIdSummaryRow = (
+    <div className="node-info-id-row">
+      <span>ID</span>
+      <strong
+        className={`node-info-id-value ${hasNodeId ? "" : "is-missing"}`}
+        title={hasNodeId ? nodeId : "n/a"}
+      >
+        {nodeIdDisplay}
+      </strong>
+      <button
+        data-readonly-allow=""
+        type="button"
+        disabled={!hasNodeId}
+        onClick={(event) => {
+          event.stopPropagation();
+          void copyNodeId();
+        }}
+        title={hasNodeId ? (nodeIdCopied ? "节点 ID 已复制" : "复制节点 ID") : "无可用节点 ID"}
+        aria-label={hasNodeId ? (nodeIdCopied ? "节点 ID 已复制" : "复制节点 ID") : "无可用节点 ID"}
+      >
+        {nodeIdCopied ? <Check size={12} /> : <Copy size={12} />}
+      </button>
+    </div>
+  );
 
   const copyGeneratedPrompt = () => {
     if (!generatedVideoPrompt) return;
@@ -8289,42 +8387,46 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               <Maximize2 size={13} />
             </button>
           )}
-          {generatedVideoSnapshot && (
-            <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
-              <button data-readonly-allow=""
-                type="button"
-                className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
-                onClick={() => {
-                  setPreviewColorMenuOpen(false);
-                  if (generatedInfoOpen) {
-                    setGeneratedInfoOpen(false);
-                    return;
-                  }
-                  setGeneratedInfoOpen(true);
-                }}
-                title="查看生成信息"
-                aria-label="查看生成信息"
-                aria-expanded={generatedInfoOpen}
+          <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
+            <button data-readonly-allow=""
+              type="button"
+              className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
+              onClick={() => {
+                setPreviewColorMenuOpen(false);
+                if (generatedInfoOpen) {
+                  setGeneratedInfoOpen(false);
+                  return;
+                }
+                setGeneratedInfoOpen(true);
+              }}
+              title={generatedVideoSnapshot ? "查看生成信息" : "查看视频信息"}
+              aria-label={generatedVideoSnapshot ? "查看生成信息" : "查看视频信息"}
+              aria-expanded={generatedInfoOpen}
+            >
+              <Info size={13} />
+            </button>
+            {generatedInfoOpen && createPortal(
+              <aside
+                ref={generatedInfoPanelRef}
+                className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
+                aria-label={generatedVideoSnapshot ? "视频生成信息" : "视频信息"}
+                style={generatedInfoPosition}
+                onPointerDown={beginGeneratedInfoMiddlePan}
+                onPointerMove={moveGeneratedInfoMiddlePan}
+                onPointerUp={endGeneratedInfoMiddlePan}
+                onPointerCancel={endGeneratedInfoMiddlePan}
+                onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
               >
-                <Info size={13} />
-              </button>
-              {generatedInfoOpen && createPortal(
-                <aside
-                  ref={generatedInfoPanelRef}
-                  className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
-                  aria-label="视频生成信息"
-                  style={generatedInfoPosition}
-                  onPointerDown={beginGeneratedInfoMiddlePan}
-                  onPointerMove={moveGeneratedInfoMiddlePan}
-                  onPointerUp={endGeneratedInfoMiddlePan}
-                  onPointerCancel={endGeneratedInfoMiddlePan}
-                  onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
-                >
-                  <header>
-                    <div>
-                      <strong>生成信息</strong>
-                      <span>{isVideoUpscalePreview ? "超分预览" : isSecondaryPreview ? "2采预览" : "1采预览"}</span>
-                    </div>
+                <header>
+                  <div>
+                    <strong>{generatedVideoSnapshot ? "生成信息" : "视频信息"}</strong>
+                    <span>
+                      {generatedVideoSnapshot
+                        ? (isVideoUpscalePreview ? "超分预览" : isSecondaryPreview ? "2采预览" : "1采预览")
+                        : generatedVideoFooterStatus}
+                    </span>
+                  </div>
+                  {generatedVideoSnapshot && (
                     <button
                       type="button"
                       className="generated-info-copy-button"
@@ -8334,174 +8436,196 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                     >
                       {generationInfoCopied ? <Check size={13} /> : <Copy size={13} />}
                     </button>
-                  </header>
-                  <section className="generated-video-info-summary">
-                    <div>
-                      <span>Seed</span>
-                      <strong title={generatedVideoSeed || "未记录"}>{generatedVideoSeed || "未记录"}</strong>
-                      <button
-                        type="button"
-                        disabled={!generatedVideoSeed}
-                        onClick={copyGeneratedSeed}
-                        title={copied ? "Seed 已复制" : "复制 Seed"}
-                        aria-label={copied ? "Seed 已复制" : "复制 Seed"}
-                      >
-                        {copied ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
-                    </div>
-                    <div>
-                      <span>基础</span>
-                      <strong>{videoDurationAspectLabel(generatedVideoSnapshot.durationSeconds, generatedVideoSnapshot.aspectRatio)}</strong>
-                    </div>
-                    <div>
-                      <span>耗时</span>
-                      <strong>{formattedGenerationElapsed(record.content)}</strong>
-                    </div>
-                    <div>
-                      <span>模型</span>
-                      <strong title={generatedVideoSnapshot.externalModelId ?? generatedVideoSnapshot.diffusionModelName}>
-                        {generatedVideoSnapshot.externalModelLabel
-                          ?? h3DiffusionModelDisplayName(generatedVideoSnapshot.diffusionModelName)}
-                      </strong>
-                    </div>
-                    {!generatedVideoSnapshot.externalProvider ? (
-                      <>
-                        <div>
-                          <span>生成方案</span>
-                          <strong title={generatedVideoWorkflowModule?.id ?? generatedVideoSnapshot.workflowModuleId ?? "未记录"}>
-                            {generatedVideoWorkflowLabel}
-                          </strong>
-                        </div>
-                        <div>
-                          <span>参数预设</span>
-                          <strong>{generatedVideoSnapshot.presetName ?? "未记录"}</strong>
-                        </div>
-                        <ColabSnapshotMetaItem snapshot={generatedVideoSnapshot} />
-                      </>
-                    ) : (
-                      <>
-                        <div>
-                          <span>执行渠道</span>
-                          <strong>{generatedVideoSnapshot.externalProviderLabel ?? generatedVideoSnapshot.externalProvider}</strong>
-                        </div>
-                        <div>
-                          <span>积分消耗</span>
-                          <strong>
-                            {(() => {
-                              const credits = generatedVideoSnapshot.externalCreditsCost
-                                ?? generatedVideoSnapshot.externalQuotedCredits
-                                ?? (typeof record.content.externalCostCredits === "number"
-                                  ? record.content.externalCostCredits
-                                  : null);
-                              return credits !== null ? `${credits} 积分` : "平台未返回";
-                            })()}
-                          </strong>
-                        </div>
-                      </>
-                    )}
-                  </section>
-                  {generatedVideoSnapshot.externalProvider ? (
-                    <ExternalProviderSnapshotInfo snapshot={generatedVideoSnapshot as unknown as Record<string, unknown>} />
+                  )}
+                </header>
+                <section className="generated-video-info-summary">
+                  {nodeIdSummaryRow}
+                  {generatedVideoSnapshot ? (
+                    <>
+                      <div>
+                        <span>Seed</span>
+                        <strong title={generatedVideoSeed || "未记录"}>{generatedVideoSeed || "未记录"}</strong>
+                        <button
+                          type="button"
+                          disabled={!generatedVideoSeed}
+                          onClick={copyGeneratedSeed}
+                          title={copied ? "Seed 已复制" : "复制 Seed"}
+                          aria-label={copied ? "Seed 已复制" : "复制 Seed"}
+                        >
+                          {copied ? <Check size={12} /> : <Copy size={12} />}
+                        </button>
+                      </div>
+                      <div>
+                        <span>基础</span>
+                        <strong>{videoDurationAspectLabel(generatedVideoSnapshot.durationSeconds, generatedVideoSnapshot.aspectRatio)}</strong>
+                      </div>
+                      <div>
+                        <span>耗时</span>
+                        <strong>{formattedGenerationElapsed(record.content)}</strong>
+                      </div>
+                      <div>
+                        <span>模型</span>
+                        <strong title={generatedVideoSnapshot.externalModelId ?? generatedVideoSnapshot.diffusionModelName}>
+                          {generatedVideoSnapshot.externalModelLabel
+                            ?? h3DiffusionModelDisplayName(generatedVideoSnapshot.diffusionModelName)}
+                        </strong>
+                      </div>
+                      {!generatedVideoSnapshot.externalProvider ? (
+                        <>
+                          <div>
+                            <span>生成方案</span>
+                            <strong title={generatedVideoWorkflowModule?.id ?? generatedVideoSnapshot.workflowModuleId ?? "未记录"}>
+                              {generatedVideoWorkflowLabel}
+                            </strong>
+                          </div>
+                          <div>
+                            <span>参数预设</span>
+                            <strong>{generatedVideoSnapshot.presetName ?? "未记录"}</strong>
+                          </div>
+                          <ColabSnapshotMetaItem snapshot={generatedVideoSnapshot} />
+                        </>
+                      ) : (
+                        <>
+                          <div>
+                            <span>执行渠道</span>
+                            <strong>{generatedVideoSnapshot.externalProviderLabel ?? generatedVideoSnapshot.externalProvider}</strong>
+                          </div>
+                          <div>
+                            <span>积分消耗</span>
+                            <strong>
+                              {(() => {
+                                const credits = generatedVideoSnapshot.externalCreditsCost
+                                  ?? generatedVideoSnapshot.externalQuotedCredits
+                                  ?? (typeof record.content.externalCostCredits === "number"
+                                    ? record.content.externalCostCredits
+                                    : null);
+                                return credits !== null ? `${credits} 积分` : "平台未返回";
+                              })()}
+                            </strong>
+                          </div>
+                        </>
+                      )}
+                    </>
                   ) : (
+                    <>
+                      <div>
+                        <span>状态</span>
+                        <strong>{generatedVideoFooterStatus}</strong>
+                      </div>
+                      {originalName && (
+                        <div>
+                          <span>文件名</span>
+                          <strong title={originalName}>{originalName}</strong>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+                {generatedVideoSnapshot && (
                   <>
-                  <section className="generated-video-stage-info">
-                    <h4>1采</h4>
-                    <dl>
-                      <dt>分辨率</dt><dd>{generatedVideoSnapshot.primaryResolutionMegapixels.toFixed(1)} MP</dd>
-                      <dt>放大倍率</dt><dd>{generatedVideoSnapshot.primaryUpscaleFactorRecorded === false
-                        ? "未记录"
-                        : `${generatedVideoSnapshot.primaryUpscaleFactor.toFixed(1)}×`}</dd>
-                      {generatedVideoUsesReferenceImageSize && <>
-                        <dt>参考图模式</dt>
-                        <dd>{generatedVideoSnapshot.refImageSizeRecorded === false ? "未记录" : generatedVideoSnapshot.refImageSize}</dd>
-                      </>}
-                      <dt>视频 / 音频 Steps</dt><dd>{generatedVideoSnapshot.primaryVideoSteps} / {generatedVideoSnapshot.primaryAudioSteps}</dd>
-                      <dt>LoRA</dt>
-                      <dd title={generatedVideoSnapshot.loraBypassed ? "—" : generatedVideoSnapshot.loraName}>
-                        {generatedVideoSnapshot.loraBypassed
-                          ? "—"
-                          : <LoraNameWithStrength name={generatedVideoSnapshot.loraName}
-                            strength={generatedVideoSnapshot.loraStrength}
-                            recorded={generatedVideoSnapshot.loraStrengthRecorded !== false} />}
-                      </dd>
-                      <StyleLoraInfo slots={generatedStyleUsage.primary}
-                        hasSecondStage={generatedVideoSnapshot.styleLoraHasSecondStage ?? Boolean(generatedVideoWorkflowModule?.bindings.livePreviewNodeId)}
-                        strengthRecorded={generatedVideoSnapshot.primaryStyleLoras !== undefined || generatedVideoSnapshot.styleLoraStrengthRecorded !== false} />
-                      <dt>亮度 / 对比度 / 饱和度</dt>
-                      <dd>{generatedVideoSnapshot.primaryBrightness.toFixed(2)} / {generatedVideoSnapshot.primaryContrast.toFixed(2)} / {generatedVideoSnapshot.primarySaturation.toFixed(2)}</dd>
-                    </dl>
-                  </section>
-                  {generatedVideoSnapshot.videoUpscale && <section className="generated-video-stage-info">
-                    <h4>视频超分</h4>
-                    <dl>
-                      <dt>工作流方案</dt><dd>{generatedVideoSnapshot.videoUpscale.workflowModuleName} · {generatedVideoSnapshot.videoUpscale.workflowModuleRevision}</dd>
-                      {Object.entries(generatedVideoSnapshot.videoUpscale.parameters).map(([key, value]) =>
-                        <Fragment key={key}><dt>{generatedVideoSnapshot.videoUpscale?.parameterLabels[key] ?? key}</dt><dd>{value}</dd></Fragment>)}
-                    </dl>
-                  </section>}
-                  {isSecondaryPreview && !isVideoUpscalePreview && (
+                    {generatedVideoSnapshot.externalProvider ? (
+                      <ExternalProviderSnapshotInfo snapshot={generatedVideoSnapshot as unknown as Record<string, unknown>} />
+                    ) : (
+                    <>
                     <section className="generated-video-stage-info">
-                      <h4>2采</h4>
+                      <h4>1采</h4>
                       <dl>
-                        <dt>分辨率</dt><dd>{generatedVideoSnapshot.secondaryResolutionMegapixels.toFixed(1)} MP</dd>
+                        <dt>分辨率</dt><dd>{generatedVideoSnapshot.primaryResolutionMegapixels.toFixed(1)} MP</dd>
+                        <dt>放大倍率</dt><dd>{generatedVideoSnapshot.primaryUpscaleFactorRecorded === false
+                          ? "未记录"
+                          : `${generatedVideoSnapshot.primaryUpscaleFactor.toFixed(1)}×`}</dd>
                         {generatedVideoUsesReferenceImageSize && <>
                           <dt>参考图模式</dt>
                           <dd>{generatedVideoSnapshot.refImageSizeRecorded === false ? "未记录" : generatedVideoSnapshot.refImageSize}</dd>
                         </>}
-                        <dt>视频 Steps</dt><dd>{generatedVideoSnapshot.secondarySchedulerSteps}</dd>
+                        <dt>视频 / 音频 Steps</dt><dd>{generatedVideoSnapshot.primaryVideoSteps} / {generatedVideoSnapshot.primaryAudioSteps}</dd>
                         <dt>LoRA</dt>
-                        <dd title={generatedVideoSnapshot.secondaryLoraBypassed
-                          ? "—"
-                          : generatedVideoSnapshot.secondaryLoraName}>
-                          {generatedVideoSnapshot.secondaryLoraBypassed
+                        <dd title={generatedVideoSnapshot.loraBypassed ? "—" : generatedVideoSnapshot.loraName}>
+                          {generatedVideoSnapshot.loraBypassed
                             ? "—"
-                            : <LoraNameWithStrength name={generatedVideoSnapshot.secondaryLoraName}
-                              strength={generatedVideoSnapshot.secondaryLoraStrength}
-                              recorded={generatedVideoSnapshot.secondaryLoraStrengthRecorded !== false} />}
+                            : <LoraNameWithStrength name={generatedVideoSnapshot.loraName}
+                              strength={generatedVideoSnapshot.loraStrength}
+                              recorded={generatedVideoSnapshot.loraStrengthRecorded !== false} />}
                         </dd>
-                        <StyleLoraInfo slots={generatedStyleUsage.secondary}
-                          strengthRecorded={generatedVideoSnapshot.secondaryStyleLoras !== undefined || generatedVideoSnapshot.styleLoraStrengthRecorded !== false} />
+                        <StyleLoraInfo slots={generatedStyleUsage.primary}
+                          hasSecondStage={generatedVideoSnapshot.styleLoraHasSecondStage ?? Boolean(generatedVideoWorkflowModule?.bindings.livePreviewNodeId)}
+                          strengthRecorded={generatedVideoSnapshot.primaryStyleLoras !== undefined || generatedVideoSnapshot.styleLoraStrengthRecorded !== false} />
                         <dt>亮度 / 对比度 / 饱和度</dt>
-                        <dd>{generatedVideoSnapshot.secondaryBrightness.toFixed(2)} / {generatedVideoSnapshot.secondaryContrast.toFixed(2)} / {generatedVideoSnapshot.secondarySaturation.toFixed(2)}</dd>
+                        <dd>{generatedVideoSnapshot.primaryBrightness.toFixed(2)} / {generatedVideoSnapshot.primaryContrast.toFixed(2)} / {generatedVideoSnapshot.primarySaturation.toFixed(2)}</dd>
                       </dl>
                     </section>
-                  )}
+                    {generatedVideoSnapshot.videoUpscale && <section className="generated-video-stage-info">
+                      <h4>视频超分</h4>
+                      <dl>
+                        <dt>工作流方案</dt><dd>{generatedVideoSnapshot.videoUpscale.workflowModuleName} · {generatedVideoSnapshot.videoUpscale.workflowModuleRevision}</dd>
+                        {Object.entries(generatedVideoSnapshot.videoUpscale.parameters).map(([key, value]) =>
+                          <Fragment key={key}><dt>{generatedVideoSnapshot.videoUpscale?.parameterLabels[key] ?? key}</dt><dd>{value}</dd></Fragment>)}
+                      </dl>
+                    </section>}
+                    {isSecondaryPreview && !isVideoUpscalePreview && (
+                      <section className="generated-video-stage-info">
+                        <h4>2采</h4>
+                        <dl>
+                          <dt>分辨率</dt><dd>{generatedVideoSnapshot.secondaryResolutionMegapixels.toFixed(1)} MP</dd>
+                          {generatedVideoUsesReferenceImageSize && <>
+                            <dt>参考图模式</dt>
+                            <dd>{generatedVideoSnapshot.refImageSizeRecorded === false ? "未记录" : generatedVideoSnapshot.refImageSize}</dd>
+                          </>}
+                          <dt>视频 Steps</dt><dd>{generatedVideoSnapshot.secondarySchedulerSteps}</dd>
+                          <dt>LoRA</dt>
+                          <dd title={generatedVideoSnapshot.secondaryLoraBypassed
+                            ? "—"
+                            : generatedVideoSnapshot.secondaryLoraName}>
+                            {generatedVideoSnapshot.secondaryLoraBypassed
+                              ? "—"
+                              : <LoraNameWithStrength name={generatedVideoSnapshot.secondaryLoraName}
+                                strength={generatedVideoSnapshot.secondaryLoraStrength}
+                                recorded={generatedVideoSnapshot.secondaryLoraStrengthRecorded !== false} />}
+                          </dd>
+                          <StyleLoraInfo slots={generatedStyleUsage.secondary}
+                            strengthRecorded={generatedVideoSnapshot.secondaryStyleLoras !== undefined || generatedVideoSnapshot.styleLoraStrengthRecorded !== false} />
+                          <dt>亮度 / 对比度 / 饱和度</dt>
+                          <dd>{generatedVideoSnapshot.secondaryBrightness.toFixed(2)} / {generatedVideoSnapshot.secondaryContrast.toFixed(2)} / {generatedVideoSnapshot.secondarySaturation.toFixed(2)}</dd>
+                        </dl>
+                      </section>
+                    )}
+                    </>
+                    )}
+                    <section className="generated-video-prompt-info">
+                      <div>
+                        <h4 title={generatedVideoPromptVersionLabel ? `提示词 ${generatedVideoPromptVersionLabel}` : "提示词"}>
+                          提示词{generatedVideoPromptVersionLabel ? ` ${generatedVideoPromptVersionLabel}` : ""}
+                        </h4>
+                        <button
+                          type="button"
+                          disabled={!generatedVideoPrompt && !generatedVideoPromptInformation}
+                          onClick={() => {
+                            setGeneratedInfoOpen(false);
+                            setGeneratedPromptDialogOpen(true);
+                          }}
+                          title="在大窗中查看提示词和备注"
+                          aria-label="在大窗中查看提示词和备注"
+                        >
+                          <Maximize2 size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!generatedVideoPrompt}
+                          onClick={copyGeneratedPrompt}
+                          title={promptCopied ? "提示词已复制" : "复制提示词"}
+                          aria-label={promptCopied ? "提示词已复制" : "复制提示词"}
+                        >
+                          {promptCopied ? <Check size={12} /> : <Copy size={12} />}
+                        </button>
+                      </div>
+                      <p title={generatedVideoPrompt}>{generatedVideoPrompt || "未记录提示词"}</p>
+                    </section>
                   </>
-                  )}
-                  <section className="generated-video-prompt-info">
-                    <div>
-                      <h4 title={generatedVideoPromptVersionLabel ? `提示词 ${generatedVideoPromptVersionLabel}` : "提示词"}>
-                        提示词{generatedVideoPromptVersionLabel ? ` ${generatedVideoPromptVersionLabel}` : ""}
-                      </h4>
-                      <button
-                        type="button"
-                        disabled={!generatedVideoPrompt && !generatedVideoPromptInformation}
-                        onClick={() => {
-                          setGeneratedInfoOpen(false);
-                          setGeneratedPromptDialogOpen(true);
-                        }}
-                        title="在大窗中查看提示词和备注"
-                        aria-label="在大窗中查看提示词和备注"
-                      >
-                        <Maximize2 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!generatedVideoPrompt}
-                        onClick={copyGeneratedPrompt}
-                        title={promptCopied ? "提示词已复制" : "复制提示词"}
-                        aria-label={promptCopied ? "提示词已复制" : "复制提示词"}
-                      >
-                        {promptCopied ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
-                    </div>
-                    <p title={generatedVideoPrompt}>{generatedVideoPrompt || "未记录提示词"}</p>
-                  </section>
-                </aside>,
-                document.body,
-              )}
-            </div>
-          )}
+                )}
+              </aside>,
+              document.body,
+            )}
+          </div>
           {generatedPromptDialogOpen && createPortal(
             <div
               className="expanded-editor-backdrop"
@@ -8675,38 +8799,44 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                 {import.meta.env.MODE === "web" ? <Download size={13} /> : <FolderOpen size={13} />}
               </button>
             )}
-            {generatedImageUrl && (
-              <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
-                <button data-readonly-allow=""
-                  type="button"
-                  className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
-                  onClick={() => {
-                    setPreviewColorMenuOpen(false);
-                    setGeneratedInfoOpen((open) => !open);
-                  }}
-                  title="查看图片生成信息"
-                  aria-label="查看图片生成信息"
-                  aria-expanded={generatedInfoOpen}
+            <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
+              <button data-readonly-allow=""
+                type="button"
+                className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
+                onClick={() => {
+                  setPreviewColorMenuOpen(false);
+                  setGeneratedInfoOpen((open) => !open);
+                }}
+                title="查看图片生成信息"
+                aria-label="查看图片生成信息"
+                aria-expanded={generatedInfoOpen}
+              >
+                <Info size={13} />
+              </button>
+              {generatedInfoOpen && createPortal(
+                <aside
+                  ref={generatedInfoPanelRef}
+                  className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
+                  aria-label="图片生成信息"
+                  style={generatedInfoPosition}
+                  onPointerDown={beginGeneratedInfoMiddlePan}
+                  onPointerMove={moveGeneratedInfoMiddlePan}
+                  onPointerUp={endGeneratedInfoMiddlePan}
+                  onPointerCancel={endGeneratedInfoMiddlePan}
+                  onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
                 >
-                  <Info size={13} />
-                </button>
-                {generatedInfoOpen && createPortal(
-                  <aside
-                    ref={generatedInfoPanelRef}
-                    className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
-                    aria-label="图片生成信息"
-                    style={generatedInfoPosition}
-                    onPointerDown={beginGeneratedInfoMiddlePan}
-                    onPointerMove={moveGeneratedInfoMiddlePan}
-                    onPointerUp={endGeneratedInfoMiddlePan}
-                    onPointerCancel={endGeneratedInfoMiddlePan}
-                    onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
-                  >
-                    <header>
-                      <div>
-                        <strong>图片生成信息</strong>
-                        <span>{isImageUpscalePreview ? "独立放大预览" : "图片预览"}</span>
-                      </div>
+                  <header>
+                    <div>
+                      <strong>图片生成信息</strong>
+                      <span>
+                        {isImageUpscalePreview
+                          ? "独立放大预览"
+                          : generatedImageUrl
+                            ? "图片预览"
+                            : generatedImageFooterStatus}
+                      </span>
+                    </div>
+                    {generatedImageUrl && (
                       <button
                         type="button"
                         className="generated-info-copy-button"
@@ -8716,110 +8846,124 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                       >
                         {generationInfoCopied ? <Check size={13} /> : <Copy size={13} />}
                       </button>
-                    </header>
-                    <section className="generated-video-info-summary">
-                      <div className="generated-image-material-note">
-                        <span>素材备注</span>
-                        <input
-                          className="nodrag nowheel"
-                          value={materialNoteDraft}
-                          placeholder="添加备注，供后续视频生成读取"
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onFocus={() => setMaterialNoteFocused(true)}
-                          onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
-                          onBlur={finishMaterialNoteEdit}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              event.currentTarget.blur();
-                            } else if (event.key === "Escape") {
-                              event.preventDefault();
-                              setMaterialNoteDraft(materialNoteFromContent(record.content));
-                              event.currentTarget.blur();
-                            }
-                          }}
-                          aria-label="图片素材备注"
-                          spellCheck={false}
-                        />
-                      </div>
-                      <div><span>Seed</span><strong title={generatedImageSeed || "未记录"}>{generatedImageSeed || "未记录"}</strong></div>
+                    )}
+                  </header>
+                  <section className="generated-video-info-summary">
+                    {nodeIdSummaryRow}
+                    <div className="generated-image-material-note">
+                      <span>素材备注</span>
+                      <input
+                        className="nodrag nowheel"
+                        value={materialNoteDraft}
+                        placeholder="添加备注，供后续视频生成读取"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onFocus={() => setMaterialNoteFocused(true)}
+                        onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
+                        onBlur={finishMaterialNoteEdit}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            event.currentTarget.blur();
+                          } else if (event.key === "Escape") {
+                            event.preventDefault();
+                            setMaterialNoteDraft(materialNoteFromContent(record.content));
+                            event.currentTarget.blur();
+                          }
+                        }}
+                        aria-label="图片素材备注"
+                        spellCheck={false}
+                      />
+                    </div>
+                    {generatedImageUrl ? (
+                      <>
+                        <div><span>Seed</span><strong title={generatedImageSeed || "未记录"}>{generatedImageSeed || "未记录"}</strong></div>
+                        <div>
+                          <span>尺寸</span>
+                          <strong>{Number.isFinite(generatedImageWidth) && Number.isFinite(generatedImageHeight)
+                            ? `${generatedImageWidth} × ${generatedImageHeight}`
+                            : "未记录"}</strong>
+                        </div>
+                        <div><span>耗时</span><strong>{formattedGenerationElapsed(record.content)}</strong></div>
+                        <div>
+                          <span>模型</span>
+                          <strong title={generatedImageModelName || "未记录"}>{generatedImageModelName || "未记录"}</strong>
+                        </div>
+                        <div>
+                          <span>生成方案</span>
+                          <strong title={generatedImageWorkflowModuleId || "未记录"}>{generatedImageWorkflowLabel}</strong>
+                        </div>
+                      </>
+                    ) : (
                       <div>
-                        <span>尺寸</span>
-                        <strong>{Number.isFinite(generatedImageWidth) && Number.isFinite(generatedImageHeight)
-                          ? `${generatedImageWidth} × ${generatedImageHeight}`
-                          : "未记录"}</strong>
+                        <span>状态</span>
+                        <strong>{generatedImageFooterStatus}</strong>
                       </div>
-                      <div><span>耗时</span><strong>{formattedGenerationElapsed(record.content)}</strong></div>
-                      <div>
-                        <span>模型</span>
-                        <strong title={generatedImageModelName || "未记录"}>{generatedImageModelName || "未记录"}</strong>
-                      </div>
-                      <div>
-                        <span>生成方案</span>
-                        <strong title={generatedImageWorkflowModuleId || "未记录"}>{generatedImageWorkflowLabel}</strong>
-                      </div>
-                    </section>
-                    <section className="generated-video-stage-info">
-                      <h4>{isImageUpscalePreview ? "图片放大" : "图片生成"}</h4>
-                      <dl>
-                        {generatedImageWasUpscaled && (
-                          <>
-                            <dt>目标像素</dt>
-                            <dd>{Number.isFinite(generatedImageMegapixels) ? `${generatedImageMegapixels.toFixed(1)} MP` : "未记录"}</dd>
-                          </>
-                        )}
-                        <dt>LoRA</dt>
-                        {generatedImageLoraInfo?.kind === "legacy"
-                          ? <dd title={generatedImageLoraInfo.name}>{generatedImageLoraInfo.name}</dd>
-                          : <dd>{generatedImageLoraInfo?.kind !== "entries"
-                            ? "未记录"
-                            : generatedImageLoraInfo.entries.length === 0
-                              ? "无"
-                              : generatedImageLoraInfo.entries.map((lora, index) => (
-                                <div key={index} title={lora.name}>
-                                  <LoraNameWithStrength name={lora.name} strength={lora.strength ?? 0} recorded={lora.strength !== null} />
-                                </div>
-                              ))}</dd>}
-                        <dt data-exclude-from-copy>负向提示词</dt><dd title={generatedImageNegativePrompt || "—"}>{generatedImageNegativePrompt || "—"}</dd>
-                      </dl>
-                    </section>
-                    <section className="generated-video-prompt-info">
-                      <div>
-                        <h4>正向提示词</h4>
-                        <button
-                          type="button"
-                          disabled={!generatedImagePrompt && !generatedImageNegativePrompt}
-                          onClick={() => {
-                            setGeneratedInfoOpen(false);
-                            setGeneratedPromptDialogOpen(true);
-                          }}
-                          title="在大窗中查看正向与负向提示词"
-                          aria-label="在大窗中查看正向与负向提示词"
-                        >
-                          <Maximize2 size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!generatedImagePrompt}
-                          onClick={() => {
-                            if (!generatedImagePrompt) return;
-                            onCopy(generatedImagePrompt);
-                            setPromptCopied(true);
-                            window.setTimeout(() => setPromptCopied(false), 1200);
-                          }}
-                          title={promptCopied ? "提示词已复制" : "复制提示词"}
-                          aria-label={promptCopied ? "提示词已复制" : "复制提示词"}
-                        >
-                          {promptCopied ? <Check size={12} /> : <Copy size={12} />}
-                        </button>
-                      </div>
-                      <p title={generatedImagePrompt}>{generatedImagePrompt || "未记录提示词"}</p>
-                    </section>
-                  </aside>,
-                  document.body,
-                )}
-              </div>
-            )}
+                    )}
+                  </section>
+                  {generatedImageUrl && (
+                    <>
+                      <section className="generated-video-stage-info">
+                        <h4>{isImageUpscalePreview ? "图片放大" : "图片生成"}</h4>
+                        <dl>
+                          {generatedImageWasUpscaled && (
+                            <>
+                              <dt>目标像素</dt>
+                              <dd>{Number.isFinite(generatedImageMegapixels) ? `${generatedImageMegapixels.toFixed(1)} MP` : "未记录"}</dd>
+                            </>
+                          )}
+                          <dt>LoRA</dt>
+                          {generatedImageLoraInfo?.kind === "legacy"
+                            ? <dd title={generatedImageLoraInfo.name}>{generatedImageLoraInfo.name}</dd>
+                            : <dd>{generatedImageLoraInfo?.kind !== "entries"
+                              ? "未记录"
+                              : generatedImageLoraInfo.entries.length === 0
+                                ? "无"
+                                : generatedImageLoraInfo.entries.map((lora, index) => (
+                                  <div key={index} title={lora.name}>
+                                    <LoraNameWithStrength name={lora.name} strength={lora.strength ?? 0} recorded={lora.strength !== null} />
+                                  </div>
+                                ))}</dd>}
+                          <dt data-exclude-from-copy>负向提示词</dt><dd title={generatedImageNegativePrompt || "—"}>{generatedImageNegativePrompt || "—"}</dd>
+                        </dl>
+                      </section>
+                      <section className="generated-video-prompt-info">
+                        <div>
+                          <h4>正向提示词</h4>
+                          <button
+                            type="button"
+                            disabled={!generatedImagePrompt && !generatedImageNegativePrompt}
+                            onClick={() => {
+                              setGeneratedInfoOpen(false);
+                              setGeneratedPromptDialogOpen(true);
+                            }}
+                            title="在大窗中查看正向与负向提示词"
+                            aria-label="在大窗中查看正向与负向提示词"
+                          >
+                            <Maximize2 size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!generatedImagePrompt}
+                            onClick={() => {
+                              if (!generatedImagePrompt) return;
+                              onCopy(generatedImagePrompt);
+                              setPromptCopied(true);
+                              window.setTimeout(() => setPromptCopied(false), 1200);
+                            }}
+                            title={promptCopied ? "提示词已复制" : "复制提示词"}
+                            aria-label={promptCopied ? "提示词已复制" : "复制提示词"}
+                          >
+                            {promptCopied ? <Check size={12} /> : <Copy size={12} />}
+                          </button>
+                        </div>
+                        <p title={generatedImagePrompt}>{generatedImagePrompt || "未记录提示词"}</p>
+                      </section>
+                    </>
+                  )}
+                </aside>,
+                document.body,
+              )}
+            </div>
             {generatedPromptDialogOpen && createPortal(
               <div
                 className="expanded-editor-backdrop"
@@ -10682,77 +10826,258 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               <Scaling size={14} />
             </button>
           )}
-          {isImage && (
-            <div className="generated-video-actions" aria-label="图片信息操作">
-              <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
-                <button data-readonly-allow=""
-                  type="button"
-                  className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
-                  onClick={() => setGeneratedInfoOpen((open) => !open)}
-                  title="查看图片信息"
-                  aria-label="查看图片信息"
-                  aria-expanded={generatedInfoOpen}
-                >
-                  <Info size={13} />
-                </button>
-                {generatedInfoOpen && createPortal(
-                <aside
-                  ref={generatedInfoPanelRef}
-                  className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
-                  aria-label="图片信息"
-                  style={generatedInfoPosition}
-                  onPointerDown={beginGeneratedInfoMiddlePan}
-                  onPointerMove={moveGeneratedInfoMiddlePan}
-                  onPointerUp={endGeneratedInfoMiddlePan}
-                  onPointerCancel={endGeneratedInfoMiddlePan}
-                  onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
-                >
-                  <header>
-                    <div>
-                      <strong>图片信息</strong>
-                      <span>本地图片</span>
-                    </div>
-                  </header>
-                  <section className="generated-video-info-summary">
-                    <div className="generated-image-material-note">
-                      <span>素材备注</span>
-                      <input
-                        className="nodrag nowheel"
-                        value={materialNoteDraft}
-                        placeholder="添加备注，供后续视频生成读取"
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onFocus={() => setMaterialNoteFocused(true)}
-                        onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
-                        onBlur={finishMaterialNoteEdit}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault();
-                            event.currentTarget.blur();
-                          } else if (event.key === "Escape") {
-                            event.preventDefault();
-                            setMaterialNoteDraft(materialNoteFromContent(record.content));
-                            event.currentTarget.blur();
-                          }
-                        }}
-                        aria-label="图片素材备注"
-                        spellCheck={false}
-                      />
-                    </div>
-                    <div>
-                      <span>文件名</span>
-                      <strong title={originalName}>{originalName || "未记录"}</strong>
-                    </div>
-                    <div>
-                      <span>尺寸</span>
-                      <strong>{imageDimensionLabel}</strong>
-                    </div>
-                  </section>
-                </aside>,
-                document.body,
-                )}
-              </div>
+          <div className="generated-video-actions" aria-label={isImage ? "图片信息操作" : "节点信息操作"}>
+            <div ref={generatedInfoRef} className="nodrag generated-video-info-control">
+              <button data-readonly-allow=""
+                type="button"
+                className={`node-action generated-video-info-button ${generatedInfoOpen ? "is-active" : ""}`}
+                onClick={() => setGeneratedInfoOpen((open) => !open)}
+                title={
+                  isImage
+                    ? "查看图片信息"
+                    : isAudioAsset
+                      ? "查看音频信息"
+                      : isVideoAsset
+                        ? "查看视频信息"
+                        : "查看节点信息"
+                }
+                aria-label={
+                  isImage
+                    ? "查看图片信息"
+                    : isAudioAsset
+                      ? "查看音频信息"
+                      : isVideoAsset
+                        ? "查看视频信息"
+                        : "查看节点信息"
+                }
+                aria-expanded={generatedInfoOpen}
+              >
+                <Info size={13} />
+              </button>
+              {generatedInfoOpen && createPortal(
+              <aside
+                ref={generatedInfoPanelRef}
+                className={`generated-video-info-panel ${generatedInfoPanning ? "is-middle-panning" : ""}`}
+                aria-label={
+                  isImage
+                    ? "图片信息"
+                    : isAudioAsset
+                      ? "音频信息"
+                      : isVideoAsset
+                        ? "视频信息"
+                        : "节点信息"
+                }
+                style={generatedInfoPosition}
+                onPointerDown={beginGeneratedInfoMiddlePan}
+                onPointerMove={moveGeneratedInfoMiddlePan}
+                onPointerUp={endGeneratedInfoMiddlePan}
+                onPointerCancel={endGeneratedInfoMiddlePan}
+                onWheelCapture={zoomCanvasFromGeneratedInfoWheel}
+              >
+                <header>
+                  <div>
+                    <strong>
+                      {isImage
+                        ? "图片信息"
+                        : isAudioAsset
+                          ? "音频信息"
+                          : isVideoAsset
+                            ? "视频信息"
+                            : isText
+                              ? "文本信息"
+                              : isNote
+                                ? "便签信息"
+                                : isFolder
+                                  ? "文件夹信息"
+                                  : "节点信息"}
+                    </strong>
+                    <span>
+                      {isImage
+                        ? "本地图片"
+                        : isAudioAsset
+                          ? "本地音频"
+                          : isVideoAsset
+                            ? "本地视频"
+                            : isText
+                              ? (isContentIterationNode ? "内容迭代" : "提示词")
+                              : isNote
+                                ? "便签"
+                                : isVideoGeneration
+                                  ? (isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成")
+                                  : isImageGeneration
+                                    ? "图片生成"
+                                    : isFolder
+                                      ? "子画布目录"
+                                      : record.kind}
+                    </span>
+                  </div>
+                </header>
+                <section className="generated-video-info-summary">
+                  {nodeIdSummaryRow}
+                  {isImage && (
+                    <>
+                      <div className="generated-image-material-note">
+                        <span>素材备注</span>
+                        <input
+                          className="nodrag nowheel"
+                          value={materialNoteDraft}
+                          placeholder="添加备注，供后续视频生成读取"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onFocus={() => setMaterialNoteFocused(true)}
+                          onChange={(event) => setMaterialNoteDraft(event.currentTarget.value)}
+                          onBlur={finishMaterialNoteEdit}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              event.currentTarget.blur();
+                            } else if (event.key === "Escape") {
+                              event.preventDefault();
+                              setMaterialNoteDraft(materialNoteFromContent(record.content));
+                              event.currentTarget.blur();
+                            }
+                          }}
+                          aria-label="图片素材备注"
+                          spellCheck={false}
+                        />
+                      </div>
+                      <div>
+                        <span>文件名</span>
+                        <strong title={originalName}>{originalName || "未记录"}</strong>
+                      </div>
+                      <div>
+                        <span>尺寸</span>
+                        <strong>{imageDimensionLabel}</strong>
+                      </div>
+                    </>
+                  )}
+                  {isAudioAsset && (
+                    <>
+                      <div>
+                        <span>文件名</span>
+                        <strong title={originalName}>{originalName || "未记录"}</strong>
+                      </div>
+                      <div>
+                        <span>来源</span>
+                        <strong>{sourceLabel}</strong>
+                      </div>
+                    </>
+                  )}
+                  {isVideoAsset && (
+                    <>
+                      <div>
+                        <span>文件名</span>
+                        <strong title={originalName}>{originalName || "未记录"}</strong>
+                      </div>
+                      {naturalWidth && naturalHeight && (
+                        <div>
+                          <span>尺寸</span>
+                          <strong>{imageDimensionLabel}</strong>
+                        </div>
+                      )}
+                      <div>
+                        <span>来源</span>
+                        <strong>{sourceLabel}</strong>
+                      </div>
+                    </>
+                  )}
+                  {(isText || isNote) && (
+                    <>
+                      <div>
+                        <span>标题</span>
+                        <strong title={record.title || "未命名"}>{record.title || "未命名"}</strong>
+                      </div>
+                      <div>
+                        <span>{isText && isContentIterationNode ? "版本" : "字数"}</span>
+                        <strong>
+                          {isText && isContentIterationNode
+                            ? `${promptVersions.length} 个版本`
+                            : `${textDraft.length.toLocaleString()} 字符`}
+                        </strong>
+                      </div>
+                      <div>
+                        <span>来源</span>
+                        <strong>{sourceLabel}</strong>
+                      </div>
+                    </>
+                  )}
+                  {isVideoGeneration && (
+                    <>
+                      <div>
+                        <span>类型</span>
+                        <strong>{isStoryboardReferenceCompiler ? "分镜视频生成" : "视频生成"}</strong>
+                      </div>
+                      <div>
+                        <span>渠道</span>
+                        <strong>{videoChannel}</strong>
+                      </div>
+                      <div>
+                        <span>输入</span>
+                        <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
+                      </div>
+                    </>
+                  )}
+                  {isImageGeneration && (
+                    <>
+                      <div>
+                        <span>类型</span>
+                        <strong>图片生成</strong>
+                      </div>
+                      <div>
+                        <span>输入</span>
+                        <strong>{`${mediaInputs.length} 个媒体输入`}</strong>
+                      </div>
+                    </>
+                  )}
+                  {isFolder && (
+                    <>
+                      {folderChildCanvasId && (
+                        <div>
+                          <span>子画布</span>
+                          <strong className="node-info-id-value" title={folderChildCanvasId}>
+                            {folderChildCanvasId}
+                          </strong>
+                          <button
+                            data-readonly-allow=""
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void copyFolderChildCanvasId();
+                            }}
+                            title={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
+                            aria-label={childCanvasIdCopied ? "子画布 ID 已复制" : "复制子画布 ID"}
+                          >
+                            {childCanvasIdCopied ? <Check size={12} /> : <Copy size={12} />}
+                          </button>
+                        </div>
+                      )}
+                      <div>
+                        <span>节点数</span>
+                        <strong>
+                          {typeof record.content.nodeCount === "number"
+                            ? `${record.content.nodeCount} 个节点`
+                            : "子画布"}
+                        </strong>
+                      </div>
+                    </>
+                  )}
+                  {!isImage && !isAudioAsset && !isVideoAsset && !isText && !isNote && !isVideoGeneration && !isImageGeneration && !isFolder && (
+                    <>
+                      <div>
+                        <span>类型</span>
+                        <strong>{record.kind}</strong>
+                      </div>
+                      <div>
+                        <span>来源</span>
+                        <strong>{sourceLabel}</strong>
+                      </div>
+                    </>
+                  )}
+                </section>
+              </aside>,
+              document.body,
+              )}
             </div>
-          )}
+          </div>
         </footer>
       )}
       {(isText || isImage || isGeneratedImage || isAudioAsset || isVideoAsset || isVideoGeneration || isImageGeneration || isGeneratedVideo) && !isFolder && (

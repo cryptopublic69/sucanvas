@@ -46,7 +46,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use futures_util::StreamExt;
@@ -400,10 +400,13 @@ pub(crate) fn router(state: WebState) -> Router {
     Router::new()
         .route("/v1/agent/capabilities", get(get_capabilities))
         .route("/v1/agent/canvases", get(list_canvases).post(create_canvas))
+        .route("/v1/agent/nodes/{node_id}", get(get_node_by_id))
         .route("/v1/agent/canvases/{canvas_id}/nodes", get(get_canvas_nodes))
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}",
-            patch(patch_canvas_node).delete(delete_canvas_node),
+            get(get_canvas_node)
+                .patch(patch_canvas_node)
+                .delete(delete_canvas_node),
         )
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/asset",
@@ -1003,6 +1006,7 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "nodeDelete": true,
             "edgeMutations": true,
             "nodePatch": true,
+            "nodeLookup": true,
         },
         "kinds": ["h3-video", "external-video"],
         "channels": channels,
@@ -1201,6 +1205,7 @@ async fn create_canvas(
 #[serde(rename_all = "camelCase")]
 struct CanvasNodesQuery {
     kind: Option<String>,
+    node_id: Option<String>,
 }
 
 fn active_prompt_version(node: &NodeRecord) -> Option<&Value> {
@@ -1293,8 +1298,19 @@ fn summarize_node(
     let mut normalized = serde_json::to_value(node).unwrap_or(Value::Null);
     rpc::normalize_result(state, &mut normalized);
     let content = normalized.get("content").cloned().unwrap_or(Value::Null);
+    let incoming = edges
+        .iter()
+        .filter(|edge| edge.target_node_id == node.id)
+        .map(|edge| edge.source_node_id.clone())
+        .collect::<Vec<_>>();
+    let outgoing = edges
+        .iter()
+        .filter(|edge| edge.source_node_id == node.id)
+        .map(|edge| edge.target_node_id.clone())
+        .collect::<Vec<_>>();
     let mut summary = json!({
         "id": node.id,
+        "canvasId": node.canvas_id,
         "kind": node.kind,
         "title": node.title,
         "x": node.x,
@@ -1302,6 +1318,8 @@ fn summarize_node(
         "width": node.width,
         "height": node.height,
         "status": node.status,
+        "incomingNodeIds": incoming,
+        "outgoingNodeIds": outgoing,
     });
     if node.kind == "text" {
         let active_version = active_prompt_version(node);
@@ -1342,11 +1360,6 @@ fn summarize_node(
             .cloned()
             .unwrap_or(Value::Null);
     } else if node.kind == "video-generation" {
-        let incoming = edges
-            .iter()
-            .filter(|edge| edge.target_node_id == node.id)
-            .map(|edge| edge.source_node_id.clone())
-            .collect::<Vec<_>>();
         summary["workflowModuleId"] = content
             .get("workflowModuleId")
             .cloned()
@@ -1394,7 +1407,6 @@ fn summarize_node(
             .get("generationDuration")
             .cloned()
             .unwrap_or(Value::Null);
-        summary["incomingNodeIds"] = json!(incoming);
     } else {
         summary["originalName"] = content
             .get("originalName")
@@ -1402,6 +1414,18 @@ fn summarize_node(
             .unwrap_or(Value::Null);
         summary["assetPath"] = content.get("assetPath").cloned().unwrap_or(Value::Null);
         summary["videoUrl"] = content.get("videoUrl").cloned().unwrap_or(Value::Null);
+        summary["sourceGeneratorId"] = content
+            .get("sourceGeneratorId")
+            .cloned()
+            .unwrap_or(Value::Null);
+        summary["materialNote"] = content
+            .get("materialNote")
+            .cloned()
+            .unwrap_or(Value::Null);
+        summary["childCanvasId"] = content
+            .get("childCanvasId")
+            .cloned()
+            .unwrap_or(Value::Null);
         summary["externalProvider"] = content
             .get("externalProvider")
             .cloned()
@@ -1421,6 +1445,133 @@ fn summarize_node(
             .unwrap_or(Value::Bool(false));
     }
     summary
+}
+
+fn validate_lookup_node_id(raw_node_id: &str) -> Result<&str, Response> {
+    let trimmed = raw_node_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid nodeId"));
+    }
+    Ok(trimmed)
+}
+
+async fn build_node_lookup_response(
+    state: &WebState,
+    snapshot: &crate::models::WorkspaceSnapshot,
+    node: &NodeRecord,
+) -> Response {
+    let web_settings = {
+        let _guard = state.settings_guard.lock().await;
+        read_web_settings(state)
+    };
+    let incoming_edges = snapshot
+        .edges
+        .iter()
+        .filter(|edge| edge.target_node_id == node.id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let outgoing_edges = snapshot
+        .edges
+        .iter()
+        .filter(|edge| edge.source_node_id == node.id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut related_ids = Vec::<String>::new();
+    let mut push_related = |candidate: &str| {
+        if !candidate.is_empty()
+            && candidate != node.id
+            && !related_ids.iter().any(|existing| existing == candidate)
+        {
+            related_ids.push(candidate.to_owned());
+        }
+    };
+    for edge in &incoming_edges {
+        push_related(&edge.source_node_id);
+    }
+    for edge in &outgoing_edges {
+        push_related(&edge.target_node_id);
+    }
+    if let Some(generator_id) = node.content.get("sourceGeneratorId").and_then(Value::as_str) {
+        push_related(generator_id);
+    }
+    let related_nodes = related_ids
+        .iter()
+        .filter_map(|rel_id| snapshot.nodes.iter().find(|candidate| candidate.id == *rel_id))
+        .map(|rel_node| summarize_node(state, &web_settings, rel_node, &snapshot.edges))
+        .collect::<Vec<_>>();
+
+    Json(json!({
+        "ok": true,
+        "canvasId": snapshot.canvas.id,
+        "canvas": snapshot.canvas,
+        "node": summarize_node(state, &web_settings, node, &snapshot.edges),
+        "incomingEdges": incoming_edges,
+        "outgoingEdges": outgoing_edges,
+        "relatedNodes": related_nodes,
+    }))
+    .into_response()
+}
+
+async fn get_node_by_id(
+    State(state): State<WebState>,
+    AxumPath(node_id): AxumPath<String>,
+) -> Response {
+    let node_id = match validate_lookup_node_id(&node_id) {
+        Ok(id) => id.to_owned(),
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    let canvas_id = match state.core.database.node_canvas_id(&node_id) {
+        Ok(Some(canvas_id)) => canvas_id,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, format!("node not found: {node_id}")),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let msg = error.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, msg);
+        }
+    };
+    let Some(node) = snapshot.nodes.iter().find(|candidate| candidate.id == node_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("node not found: {node_id}"));
+    };
+    build_node_lookup_response(&state, &snapshot, node).await
+}
+
+async fn get_canvas_node(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+) -> Response {
+    let node_id = match validate_lookup_node_id(&node_id) {
+        Ok(id) => id.to_owned(),
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let msg = error.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, msg);
+        }
+    };
+    let Some(node) = snapshot.nodes.iter().find(|candidate| candidate.id == node_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("node {node_id} not found in canvas {canvas_id}"),
+        );
+    };
+    build_node_lookup_response(&state, &snapshot, node).await
 }
 
 async fn get_canvas_nodes(
@@ -1446,6 +1597,11 @@ async fn get_canvas_nodes(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let node_id_filter = query
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let web_settings = {
         let _guard = state.settings_guard.lock().await;
         read_web_settings(&state)
@@ -1454,6 +1610,7 @@ async fn get_canvas_nodes(
         .nodes
         .iter()
         .filter(|node| kind_filter.is_none_or(|kind| node.kind == kind))
+        .filter(|node| node_id_filter.is_none_or(|target_id| node.id == target_id))
         .map(|node| summarize_node(&state, &web_settings, node, &snapshot.edges))
         .collect::<Vec<_>>();
     Json(json!({
@@ -8482,6 +8639,244 @@ mod tests {
             final_text.content["referenceSelection"]["assets"].as_array().unwrap().len(),
             1
         );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn direct_node_lookup_and_node_id_filter_resolve_across_canvases() {
+        let (root, state, app) = setup_test_env("http://127.0.0.1:9");
+
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(cap["features"]["nodeLookup"], true);
+
+        let canvas_a = state.core.database.create_project("Canvas A").unwrap().canvas;
+        let canvas_b = state.core.database.create_project("Canvas B").unwrap().canvas;
+
+        let img = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas_b.id.clone()),
+                kind: Some("image".to_owned()),
+                title: "女主定妆".to_owned(),
+                content: json!({
+                    "originalName": "heroine.png",
+                    "assetPath": "sucanvas-input://heroine.png",
+                    "materialNote": "黑长直、红色旗袍"
+                }),
+                source: Some("manual".to_owned()),
+                request_id: None,
+                x: Some(80.0),
+                y: Some(120.0),
+                width: Some(240.0),
+                height: Some(240.0),
+            })
+            .unwrap()
+            .node;
+        let gen_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas_b.id.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "视频生成".to_owned(),
+                content: json!({ "generationMode": "reference-to-video" }),
+                source: Some("manual".to_owned()),
+                request_id: None,
+                x: Some(380.0),
+                y: Some(120.0),
+                width: Some(300.0),
+                height: Some(280.0),
+            })
+            .unwrap()
+            .node;
+        let out_video = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas_b.id.clone()),
+                kind: Some("generated-video".to_owned()),
+                title: "成片".to_owned(),
+                content: json!({
+                    "originalName": "out.mp4",
+                    "sourceGeneratorId": gen_node.id,
+                }),
+                source: Some("generated".to_owned()),
+                request_id: None,
+                x: Some(740.0),
+                y: Some(120.0),
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .unwrap()
+            .node;
+        state
+            .core
+            .database
+            .create_edge(CreateEdgeInput {
+                canvas_id: Some(canvas_b.id.clone()),
+                source_node_id: img.id.clone(),
+                target_node_id: gen_node.id.clone(),
+                kind: Some("input".to_owned()),
+                metadata: json!({}),
+            })
+            .unwrap();
+        state
+            .core
+            .database
+            .create_edge(CreateEdgeInput {
+                canvas_id: Some(canvas_b.id.clone()),
+                source_node_id: gen_node.id.clone(),
+                target_node_id: out_video.id.clone(),
+                kind: Some("output".to_owned()),
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        // Cross-canvas direct lookup without passing canvasId.
+        let (lookup_status, lookup_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/nodes/{}", out_video.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lookup_status, StatusCode::OK, "body={lookup_body}");
+        assert_eq!(lookup_body["canvasId"], canvas_b.id);
+        assert_eq!(lookup_body["node"]["id"], out_video.id);
+        assert_eq!(lookup_body["node"]["canvasId"], canvas_b.id);
+        assert_eq!(lookup_body["node"]["sourceGeneratorId"], gen_node.id);
+        assert_eq!(lookup_body["node"]["incomingNodeIds"], json!([gen_node.id]));
+        assert_eq!(lookup_body["incomingEdges"].as_array().unwrap().len(), 1);
+        assert_eq!(lookup_body["relatedNodes"][0]["id"], gen_node.id);
+
+        // Lookup image node verifies materialNote + outgoingNodeIds.
+        let (img_status, img_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/nodes/{}", img.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(img_status, StatusCode::OK);
+        assert_eq!(img_body["node"]["materialNote"], "黑长直、红色旗袍");
+        assert_eq!(img_body["node"]["outgoingNodeIds"], json!([gen_node.id]));
+
+        // Canvas-scoped single-node lookup succeeds on canvas_b and 404s on canvas_a.
+        let (scoped_ok_status, scoped_ok_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas_b.id, img.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(scoped_ok_status, StatusCode::OK);
+        assert_eq!(scoped_ok_body["node"]["id"], img.id);
+
+        let (scoped_miss_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas_a.id, img.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(scoped_miss_status, StatusCode::NOT_FOUND);
+
+        // Query filter ?nodeId= narrows list to that single node.
+        let (filter_status, filter_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{}/nodes?nodeId={}", canvas_b.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(filter_status, StatusCode::OK);
+        let filtered_nodes = filter_body["nodes"].as_array().unwrap();
+        assert_eq!(filtered_nodes.len(), 1);
+        assert_eq!(filtered_nodes[0]["id"], gen_node.id);
+
+        // Invalid n/a ID returns 400; missing ID returns 404.
+        let (na_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/nodes/n%2Fa")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(na_status, StatusCode::BAD_REQUEST);
+
+        let (missing_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/nodes/node%3Adoes-not-exist")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(root);
     }

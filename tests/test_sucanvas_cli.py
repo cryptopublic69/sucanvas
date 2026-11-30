@@ -67,13 +67,55 @@ def make_handler(state: MockState):
                         },
                     },
                 )
+            elif self.path.startswith("/v1/agent/nodes/"):
+                raw_id = self.path.split("/v1/agent/nodes/", 1)[1].split("?", 1)[0]
+                node_id = urllib.parse.unquote(raw_id) if "urllib" in globals() else raw_id.replace("%3A", ":")
+                if not node_id or node_id.lower() == "n/a":
+                    self._send_json(400, {"ok": False, "error": "invalid nodeId"})
+                    return
+                state.requests.append(("GET", self.path, {}))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "canvasId": "canvas:1",
+                        "canvas": {"id": "canvas:1", "name": "Demo"},
+                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "image", "title": "Ref"},
+                        "incomingEdges": [],
+                        "outgoingEdges": [],
+                        "relatedNodes": [],
+                    },
+                )
+            elif self.path.startswith("/v1/agent/canvases/") and "/nodes/" in self.path:
+                state.requests.append(("GET", self.path, {}))
+                raw_id = self.path.rsplit("/nodes/", 1)[1].split("?", 1)[0]
+                node_id = raw_id.replace("%3A", ":")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "canvasId": "canvas:1",
+                        "canvas": {"id": "canvas:1", "name": "Demo"},
+                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "text", "title": "S01"},
+                        "incomingEdges": [],
+                        "outgoingEdges": [],
+                        "relatedNodes": [],
+                    },
+                )
             elif self.path.startswith("/v1/agent/canvases/") and "/nodes" in self.path:
+                state.requests.append(("GET", self.path, {}))
+                all_nodes = [
+                    {"id": "node:text-1", "canvasId": "canvas:1", "kind": "text", "title": "S01"},
+                    {"id": "node:old", "canvasId": "canvas:1", "kind": "image", "title": "Old"},
+                ]
+                if "nodeId=node%3Atext-1" in self.path or "nodeId=node:text-1" in self.path:
+                    all_nodes = [n for n in all_nodes if n["id"] == "node:text-1"]
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "canvas": {"id": "canvas:1", "name": "Demo"},
-                        "nodes": [{"id": "node:text-1", "kind": "text", "title": "S01"}],
+                        "nodes": all_nodes,
                         "edges": [],
                     },
                 )
@@ -655,6 +697,70 @@ class TestSucanvasCli(unittest.TestCase):
             self.env,
         )
         self.assertEqual(r7.returncode, 0, r7.stderr)
+
+    def test_direct_node_lookup_and_auto_resolved_canvas_id(self) -> None:
+        run_cli(
+            [
+                "config",
+                "init",
+                "--base-url",
+                self.base_url,
+                "--token",
+                self.state.token,
+                "--download-dir",
+                str(self.dl_dir),
+            ],
+            self.env,
+        )
+
+        # Direct node lookup without --canvas-id
+        n1 = run_cli(["node", "--node-id", "node:old"], self.env)
+        self.assertEqual(n1.returncode, 0, n1.stderr)
+        n1_data = json.loads(n1.stdout)
+        self.assertEqual(n1_data["canvasId"], "canvas:1")
+        self.assertEqual(n1_data["node"]["id"], "node:old")
+
+        # Scoped node lookup with --canvas-id
+        n2 = run_cli(["node", "--canvas-id", "canvas:1", "--node-id", "node:text-1"], self.env)
+        self.assertEqual(n2.returncode, 0, n2.stderr)
+        self.assertEqual(json.loads(n2.stdout)["node"]["id"], "node:text-1")
+
+        # Filtered nodes list via --node-id
+        n3 = run_cli(["nodes", "--canvas-id", "canvas:1", "--node-id", "node:text-1"], self.env)
+        self.assertEqual(n3.returncode, 0, n3.stderr)
+        self.assertEqual([n["id"] for n in json.loads(n3.stdout)["nodes"]], ["node:text-1"])
+
+        # Omitting --canvas-id auto-resolves via /v1/agent/nodes/{nodeId}
+        u1 = run_cli(["update-node", "--node-id", "node:old", "--title", "AutoTitle"], self.env)
+        self.assertEqual(u1.returncode, 0, u1.stderr)
+        self.assertEqual(json.loads(u1.stdout)["node"]["title"], "AutoTitle")
+
+        img_file = self.root / "参考图.png"
+        img_file.write_bytes(b"PNG-AUTO")
+        ra1 = run_cli(["replace-asset", "--node-id", "node:old", "--file", str(img_file)], self.env)
+        self.assertEqual(ra1.returncode, 0, ra1.stderr)
+
+        up1 = run_cli(["upload", "--file", str(img_file), "--create-node", "--anchor-node-id", "node:text-1"], self.env)
+        self.assertEqual(up1.returncode, 0, up1.stderr)
+        self.assertEqual(self.state.last_upload_anchor, "node:text-1")
+
+        sub1 = run_cli(["submit", "--source-node-id", "node:text-1", "--prompt", "v2"], self.env)
+        self.assertEqual(sub1.returncode, 0, sub1.stderr)
+        self.assertEqual(self.state.last_submit["canvasId"], "canvas:1")
+        self.assertEqual(self.state.last_submit["mode"], "node")
+        self.assertEqual(self.state.last_submit["sourceNodeId"], "node:text-1")
+
+        d1 = run_cli(["delete-node", "--node-id", "node:old"], self.env)
+        self.assertEqual(d1.returncode, 0, d1.stderr)
+
+        # Rejects 'n/a' node IDs cleanly before making HTTP mutations
+        bad1 = run_cli(["node", "--node-id", "n/a"], self.env)
+        self.assertNotEqual(bad1.returncode, 0)
+        self.assertIn("n/a", bad1.stderr)
+
+        bad2 = run_cli(["submit", "--canvas-id", "canvas:1", "--prompt", "x", "--image", "n/a"], self.env)
+        self.assertNotEqual(bad2.returncode, 0)
+        self.assertIn("n/a", bad2.stderr)
 
 
 if __name__ == "__main__":
