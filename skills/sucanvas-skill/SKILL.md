@@ -50,6 +50,7 @@ python3 scripts/sucanvas.py capabilities
     ```
   - `node` returns `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` so you immediately know its `canvasId`, `kind`, `materialNote`, `sourceGeneratorId`, and connected upstream/downstream nodes (e.g., tracing a `generated-video` back to its `video-generation` and `text` nodes).
   - When operating directly on a copied `node:...` ID, `--canvas-id` is optional on `node`, `submit --source-node-id`, `replace-asset`, `replace-node`, `delete-node`, `update-node`, `set-inputs`, `connect`, and `upload --create-node --anchor-node-id` (the CLI automatically resolves `canvasId` via `GET /v1/agent/nodes/{nodeId}`).
+  - Note: check `capabilities` `features.nodeLookup`; when `false` or returning `404`, always include `--canvas-id "<canvasId>"` on `node` / `delete-node` / `set-inputs`. Also note `upload` does **not** accept `--title` (rename via `update-node` if needed).
   - If a node displays `n/a`, do not pass `"n/a"` as an ID; fall back to `nodes --canvas-id "<canvasId>"` to locate it.
 - **Otherwise, locate by canvas**:
   - If the user provides a `canvasId` (copied from the `i` icon on a SuCanvas project card or canvas header), use `--canvas-id "<id>"`.
@@ -103,16 +104,16 @@ python3 scripts/sucanvas.py capabilities
     --request-id "stable-jimeng-req-1"
   ```
 
-### 4. Verify reference wiring & wait safely
+### 4. Verify reference wiring (default stop here; wait on-demand only)
 Immediately after `submit`, verify that the target `video-generation` node actually received every reference `input` edge (do not rely on `202 Accepted` or `generationMode` alone):
 
 ```bash
 python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>" --kind video-generation
 ```
 
-Confirm `incomingNodeIds` on `generatorNodeId` contains the prompt `text` node AND every `node:...` reference media ID in order. When using reference images, always verify with this two-step check: (1) confirm `incomingNodeIds` contains every expected `image` node in order before/after completion, and (2) spot-check rendered visual details (face, hair, outfit/props) against the reference images rather than trusting `status: "succeeded"` alone.
+Confirm `incomingNodeIds` on `generatorNodeId` contains the prompt `text` node AND every `node:...` reference media ID in order. **Default stop point**: once `submit` returns `202 Accepted` and `incomingNodeIds` wiring is verified, **immediately stop and report `canvasId`, `jobId`, `presetName`, `generatorNodeId`, and `placeholderNodeId` (which becomes the final output node ID)** — do **not** run `wait`, do **not** download the MP4 locally, and do **not** evaluate the rendered video unless the user explicitly requests waiting, video evaluation, local download, post-processing, or multi-round autonomous iteration.
 
-`submit` returns `202 Accepted` immediately with `jobId` and `requestId`. Poll with `wait` or `status`:
+Only when a post-completion action was requested (evaluation, download, stitching, frame export, or authorized multi-round iteration), poll with `wait` or `status`:
 
 ```bash
 python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
@@ -124,6 +125,10 @@ python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
 - **Safe recovery on `code=service.2` or `code=cli.upload_state_unknown` (zero double-billing)**:
   1. Never blindly resubmit. First verify **all 3 zero-charge guards**: `job.costCredits` is `null`, `job.quoteSummary` is `null`, and (when local `dreamina-canvas` is available) `node ls --type video` confirms no new video node was created on the remote project.
   2. If `replace-asset` + `standalone` + `--provider-mode auto` returned `service.2`, switch to fresh `upload --create-node` (using lightweight `q=95` JPGs) + `set-inputs` + `--source-node-id` (`node` mode) + explicit `--provider-mode m2v` (still omitting `--preset` and `--sound`/`--no-sound` when `supportsAudioToggle: false`).
+- **Safe recovery on `code=service.1` (temporary provider blip)**:
+  1. First verify `status: "failed"`, `costCredits: null`, `quoteSummary: null`, and query `capabilities` to confirm the target provider still reports `ready: true, loggedIn: true`.
+  2. Delete the failed empty `generationPlaceholder` node (`delete-node --canvas-id <id> --node-id <placeholderNodeId>`) so the canvas stays tidy.
+  3. Verify via `node` whether the new prompt version (`v2`) was already saved onto the `text` node; if active, retry once with a fresh `--request-id` and `--prompt-version-action none` so the prompt iterator does not create a duplicate `v3`.
 
 ### 5. Asset Iteration & Canvas Node/Edge Maintenance
 When updating a reference image/audio/video to a revised V2 asset across existing downstream `video-generation` scenes (check `capabilities` `features.assetReplace` / `features.nodeReplace` first; `--canvas-id` may be omitted whenever targeting by `--node-id` or `--source`):
@@ -147,7 +152,8 @@ When updating a reference image/audio/video to a revised V2 asset across existin
    ```
    (or `nodes --canvas-id "<canvasId>" --kind video-generation`) and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
 
-### 6. Download completed videos locally & verify effective preset
+### 6. Download completed videos locally & verify effective preset (on-demand only)
+> **Default policy**: Skip both `wait` and `download` by default — stop immediately after `submit` + `incomingNodeIds` wiring verification and report `canvasId`, `jobId`, `generatorNodeId`, and `placeholderNodeId` so the user can watch directly in SuCanvas Web (and trace back by `jobId` or `nodeId` later if needed). Only run `wait` / `download` when the user explicitly requests video evaluation, local download, post-processing/frame-export, or multi-round autonomous iteration.
 ```bash
 python3 scripts/sucanvas.py download --job-id "<jobId>"
 ```
