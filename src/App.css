@@ -1642,10 +1642,13 @@ button { color: inherit; }
 .react-flow__controls-button:hover { color: white !important; background: #20242f !important; }
 .react-flow__controls-button svg { fill: currentColor !important; }
 .react-flow__controls .canvas-edge-visibility-toggle svg,
+.react-flow__controls .canvas-status-bar-toggle svg,
 .react-flow__controls .canvas-node-search-toggle svg { fill: none !important; }
 .react-flow__controls .canvas-edge-visibility-toggle[aria-pressed="true"],
+.react-flow__controls .canvas-status-bar-toggle[aria-pressed="true"],
 .react-flow__controls .canvas-node-search-toggle[aria-pressed="true"] { color: #c7beff !important; background: #30294e !important; }
 :root[data-theme="light"] .react-flow__controls .canvas-edge-visibility-toggle[aria-pressed="true"],
+:root[data-theme="light"] .react-flow__controls .canvas-status-bar-toggle[aria-pressed="true"],
 :root[data-theme="light"] .react-flow__controls .canvas-node-search-toggle[aria-pressed="true"] { color: #5943b2 !important; background: #eae4ff !important; }
 .react-flow__minimap { margin: 13px !important; overflow: hidden; background: #11141c !important; border: 1px solid #343946; border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.25); }
 .canvas-minimap-panel { margin: 13px; }

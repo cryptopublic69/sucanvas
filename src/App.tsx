@@ -128,6 +128,7 @@ import {
   FolderPlus,
   History,
   Image as ImageIcon,
+  Info,
   Link2,
   LockKeyhole,
   Map as MapIcon,
@@ -528,6 +529,13 @@ function CanvasWorkspace() {
   useEffect(() => {
     window.localStorage.setItem("infinite-canvas:hide-unselected-edges", String(hideUnselectedEdges));
   }, [hideUnselectedEdges]);
+  const [showStatusBar, setShowStatusBar] = useState(
+    () => window.localStorage.getItem("infinite-canvas:show-status-bar") === "true",
+  );
+
+  useEffect(() => {
+    window.localStorage.setItem("infinite-canvas:show-status-bar", String(showStatusBar));
+  }, [showStatusBar]);
   const [canvasName, setCanvasName] = useState("SuCanvas");
   const [editingProjectName, setEditingProjectName] = useState(false);
   const [projectNameDraft, setProjectNameDraft] = useState("");
@@ -12914,6 +12922,16 @@ function CanvasWorkspace() {
           >
             {hideUnselectedEdges ? <Unlink2 size={14} /> : <Link2 size={14} />}
           </ControlButton>
+          <ControlButton
+            className="canvas-status-bar-toggle"
+            aria-label={showStatusBar ? "隐藏底部信息栏" : "显示底部信息栏"}
+            aria-pressed={showStatusBar}
+            aria-expanded={showStatusBar}
+            onClick={() => setShowStatusBar((visible) => !visible)}
+            title={showStatusBar ? "隐藏底部信息栏" : "显示底部信息栏（状态提示与节点统计）"}
+          >
+            <Info size={14} />
+          </ControlButton>
           {SHOW_NODE_SEARCH && (
             <ControlButton
               className="canvas-node-search-toggle"
@@ -13175,14 +13193,16 @@ function CanvasWorkspace() {
           </button>
         </Panel>
 
-        <Panel position="bottom-center" className="status-panel">
-          <Link2 size={13} />
-          <span>{notice}</span>
-          <span className="status-separator">·</span>
-          <span>{nodes.length} 个节点</span>
-          <span className="status-separator">·</span>
-          <span>{edges.length} 条连接</span>
-        </Panel>
+        {showStatusBar && (
+          <Panel position="bottom-center" className="status-panel">
+            <Link2 size={13} />
+            <span>{notice}</span>
+            <span className="status-separator">·</span>
+            <span>{nodes.length} 个节点</span>
+            <span className="status-separator">·</span>
+            <span>{edges.length} 条连接</span>
+          </Panel>
+        )}
 
         {dropActive && (
           <div className="drop-overlay" aria-hidden="true">
