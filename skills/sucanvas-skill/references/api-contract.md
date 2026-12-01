@@ -8,7 +8,7 @@ All endpoints require `Authorization: Bearer <token>` (from SuCanvas Web `data/w
 `GET /v1/agent/capabilities`
 
 Returns:
-- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true }` (use for capability detection before invoking canvas mutation or node lookup commands)
+- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true }` (use for capability detection before invoking canvas mutation, node lookup, or live UI locate commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured }`
 - `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, samplerOptions, error }`
@@ -29,6 +29,11 @@ Returns:
 - `GET /v1/agent/canvases/{canvasId}/nodes/{nodeId}`: resolves a specific node inside `canvasId` (`404` if not in that canvas).
   - Both single-node endpoints reject empty or `"n/a"` IDs with `400 Bad Request` and missing nodes with `404 Not Found`.
   - Both return `200 OK` `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` (where `relatedNodes` contains summarized immediate neighbor nodes plus `sourceGeneratorId` if present).
+- `POST /v1/agent/nodes/{nodeId}/locate` and `POST /v1/agent/canvases/{canvasId}/nodes/{nodeId}/locate`:
+  - Body (optional JSON): `{ "openCanvas": true }` (`openCanvas` defaults to `true`; empty POST body is accepted).
+  - Matches exact `nodeId`, case-insensitive ID, bare ID without the `node:` prefix, or a unique partial ID substring (>= 4 chars; returns `409 Conflict` with `{ error, candidates }` if multiple nodes match, `400` on empty/`"n/a"`, `404` if missing).
+  - Broadcasts `canvas://node-locate` over SSE (`canvasId`, `nodeId`, `query`, `title`, `kind`, `openCanvas`, `ancestors`, `source: "agent"`, `requestedAt`) to authorized viewers so the open SuCanvas Web UI mirrors the local Node ID search bar — jumping to the target canvas/subcanvas when needed, centering the viewport on the node, selecting it, and pulsing its highlight ring.
+  - Returns `200 OK` `{ ok, located, broadcast, event, canvasId, canvas, ancestors, openCanvas, node }`.
 - `GET /v1/agent/canvases/{canvasId}/nodes?kind=<optional-kind>&nodeId=<optional-node-id>`:
   - Returns `{ ok, canvas, nodes, edges }`:
   - Every summarized node includes `id`, `canvasId`, `kind`, `title`, `x`, `y`, `width`, `height`, `status`, `incomingNodeIds` (ordered by `edges.created_at ASC`), and `outgoingNodeIds`.

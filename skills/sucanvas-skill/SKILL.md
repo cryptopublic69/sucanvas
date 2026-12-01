@@ -49,7 +49,12 @@ python3 scripts/sucanvas.py capabilities
     python3 scripts/sucanvas.py node --node-id "<nodeId>"
     ```
   - `node` returns `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` so you immediately know its `canvasId`, `kind`, `materialNote`, `sourceGeneratorId`, and connected upstream/downstream nodes (e.g., tracing a `generated-video` back to its `video-generation` and `text` nodes).
-  - When operating directly on a copied `node:...` ID, `--canvas-id` is optional on `node`, `submit --source-node-id`, `replace-asset`, `replace-node`, `delete-node`, `update-node`, `set-inputs`, `connect`, and `upload --create-node --anchor-node-id` (the CLI automatically resolves `canvasId` via `GET /v1/agent/nodes/{nodeId}`).
+  - **Live Canvas Search & Locate Synchronization (`locate`)**: when the user asks you to search for, find, jump to, or highlight a node in the SuCanvas canvas (and `capabilities` `features.nodeLocate` is `true`), run:
+    ```bash
+    python3 scripts/sucanvas.py locate --node-id "<nodeId>"
+    ```
+    (`--canvas-id "<canvasId>"` is optional; pass `--no-open-canvas` to avoid switching from another open canvas). This broadcasts `canvas://node-locate` over SSE so the user's open SuCanvas Web canvas immediately responds just like using the in-canvas Node ID search button — opening the target canvas/subcanvas if needed, centering on the node, selecting it, and pulsing its highlight ring.
+  - When operating directly on a copied `node:...` ID, `--canvas-id` is optional on `node`, `locate`, `submit --source-node-id`, `replace-asset`, `replace-node`, `delete-node`, `update-node`, `set-inputs`, `connect`, and `upload --create-node --anchor-node-id` (the CLI automatically resolves `canvasId` via `GET /v1/agent/nodes/{nodeId}`).
   - Note: check `capabilities` `features.nodeLookup`; when `false` or returning `404`, always include `--canvas-id "<canvasId>"` on `node` / `delete-node` / `set-inputs`. Also note `upload` does **not** accept `--title` (rename via `update-node` if needed).
   - If a node displays `n/a`, do not pass `"n/a"` as an ID; fall back to `nodes --canvas-id "<canvasId>"` to locate it.
 - **Otherwise, locate by canvas**:

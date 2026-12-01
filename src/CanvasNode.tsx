@@ -1737,6 +1737,7 @@ interface CanvasNodeData extends Record<string, unknown> {
   generationQueuePosition?: number;
   record: NodeRecord;
   matched: boolean;
+  searchLocated?: boolean;
   relationHighlighted: boolean;
   relationPromptVersionLabel: string;
   activeTaskCount: number;
@@ -2238,7 +2239,7 @@ const LEGACY_GENERATED_VIDEO_PREVIEW_WIDTH = 360;
 const BATCH_GENERATION_PREVIEW_GAP_OFFSET = 130;
 const GENERATED_VIDEO_PREVIEW_LAYOUT_VERSION = 5;
 const DEFAULT_GENERATED_VIDEO_ASPECT_RATIO = 16 / 9;
-const SHOW_NODE_SEARCH = false;
+const SHOW_NODE_SEARCH = true;
 const DEFAULT_COMFYUI_SERVER_URL = "http://192.168.5.108:8188";
 const COMFYUI_SERVER_URL_STORAGE_KEY = "infinite-canvas:comfy-server-url";
 const DEFAULT_GENERATION_SEED = "56456340597885880";
@@ -4808,6 +4809,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const {
     record,
     matched,
+    searchLocated,
     relationHighlighted,
     relationPromptVersionLabel,
     activeTaskCount,
@@ -7726,7 +7728,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
 
   return (
     <article
-      className={`canvas-node kind-${record.kind} ${isStoryboardReferenceCompiler ? "is-storyboard-reference-compiler" : ""} ${selected ? "is-selected" : ""} ${isContentIterationNode ? `is-content-iteration-node content-type-${contentNodeType}` : ""} ${usesSecondaryGreenTheme ? "is-secondary-preview" : ""} ${usesCustomPreviewTheme ? "has-custom-preview-color" : ""} ${relationHighlighted ? "is-relation-highlighted" : ""} ${matched ? "" : "is-dimmed"}`}
+      className={`canvas-node kind-${record.kind} ${isStoryboardReferenceCompiler ? "is-storyboard-reference-compiler" : ""} ${selected ? "is-selected" : ""} ${isContentIterationNode ? `is-content-iteration-node content-type-${contentNodeType}` : ""} ${usesSecondaryGreenTheme ? "is-secondary-preview" : ""} ${usesCustomPreviewTheme ? "has-custom-preview-color" : ""} ${relationHighlighted ? "is-relation-highlighted" : ""} ${matched ? "" : "is-dimmed"} ${searchLocated ? "is-search-located" : ""}`}
       style={previewThemeStyle}
       onPointerDownCapture={(event) => {
         if (preservesFooterToolbarCtrlClick(event.target)) {

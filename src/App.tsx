@@ -359,6 +359,11 @@ import {
 } from "./account/access";
 import { CanvasAccessChip, CanvasPresenceAvatars } from "./canvas/CanvasAccessIndicators";
 import { CanvasIdBadge } from "./canvas/CanvasIdBadge";
+import {
+  computeNodeFocusViewport,
+  findNodesByIdQuery,
+  normalizeNodeIdSearchQuery,
+} from "./canvas/nodeSearch";
 import { CanvasReadOnlyContext } from "./canvas/readOnly";
 import {
   ACCESS_EVENT,
@@ -492,6 +497,26 @@ const NO_CHOICES: string[] = [];
 // Admin on another user's private canvas without edit mode (Web).
 const READ_ONLY_NOTICE = "这是其他用户的私有画布，开启编辑模式后才能修改";
 
+interface CanvasNodeLocateEvent {
+  canvasId: string;
+  nodeId: string;
+  query?: string;
+  title?: string;
+  kind?: string;
+  openCanvas?: boolean;
+  ancestors?: CanvasRecord[];
+  source?: string;
+  requestedAt?: string;
+}
+
+interface NodeSearchFeedback {
+  kind: "located" | "not-found" | "empty";
+  text: string;
+  query: string;
+  matchIndex?: number;
+  matchCount?: number;
+}
+
 function CanvasWorkspace() {
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasFlowNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -612,6 +637,14 @@ function CanvasWorkspace() {
   );
   const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
   const [search, setSearch] = useState("");
+  const [nodeSearchOpen, setNodeSearchOpen] = useState(false);
+  const [nodeSearchBusy, setNodeSearchBusy] = useState(false);
+  const [nodeSearchFeedback, setNodeSearchFeedback] = useState<NodeSearchFeedback | null>(null);
+  const [searchLocatedNodeId, setSearchLocatedNodeId] = useState<string | null>(null);
+  const searchLocateTimerRef = useRef<number | null>(null);
+  const searchLocateFrameRef = useRef<number | null>(null);
+  const nodeSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const nodeSearchSequenceRef = useRef(0);
   const [relationAnchorId, setRelationAnchorId] = useState<string | null>(null);
   const [ctrlNodeSelectionActive, setCtrlNodeSelectionActive] = useState(false);
   const [spacePanActive, setSpacePanActive] = useState(false);
@@ -628,6 +661,47 @@ function CanvasWorkspace() {
     setNoticeToastMessage(message);
     setNoticeToastSequence((current) => current + 1);
   }, []);
+  const clearSearchLocateHighlight = useCallback(() => {
+    if (searchLocateTimerRef.current !== null) {
+      window.clearTimeout(searchLocateTimerRef.current);
+      searchLocateTimerRef.current = null;
+    }
+    if (searchLocateFrameRef.current !== null) {
+      window.cancelAnimationFrame(searchLocateFrameRef.current);
+      searchLocateFrameRef.current = null;
+    }
+    setSearchLocatedNodeId(null);
+  }, []);
+  const triggerSearchLocateHighlight = useCallback((nodeId: string) => {
+    clearSearchLocateHighlight();
+    searchLocateFrameRef.current = window.requestAnimationFrame(() => {
+      searchLocateFrameRef.current = null;
+      setSearchLocatedNodeId(nodeId);
+      searchLocateTimerRef.current = window.setTimeout(() => {
+        searchLocateTimerRef.current = null;
+        setSearchLocatedNodeId((current) => (current === nodeId ? null : current));
+      }, 2600);
+    });
+  }, [clearSearchLocateHighlight]);
+  const resetNodeSearchState = useCallback((closePanel = false) => {
+    nodeSearchSequenceRef.current += 1;
+    setSearch("");
+    setNodeSearchBusy(false);
+    setNodeSearchFeedback(null);
+    clearSearchLocateHighlight();
+    if (closePanel) {
+      setNodeSearchOpen(false);
+    }
+  }, [clearSearchLocateHighlight]);
+  useEffect(() => clearSearchLocateHighlight, [clearSearchLocateHighlight]);
+  useEffect(() => {
+    if (!nodeSearchOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      nodeSearchInputRef.current?.focus();
+      nodeSearchInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [nodeSearchOpen]);
   const [h3LoraOptions, setH3LoraOptions] = useState<string[]>([]);
   // CANVAS-024c: package descriptions of the image modules (the generic node draws itself from
   // them) and the ComfyUI file lists their select controls choose from.
@@ -751,6 +825,7 @@ function CanvasWorkspace() {
   const regenerateGeneratedImageRef = useRef<(id: string) => Promise<void>>(async () => { });
   const makeFlowNodeRef = useRef<((record: NodeRecord, matched?: boolean) => CanvasFlowNode) | null>(null);
   const openFolderRef = useRef<(nodeId: string) => void>(() => undefined);
+  const handleRemoteNodeLocateRef = useRef<(payload: CanvasNodeLocateEvent) => Promise<void>>(async () => undefined);
   const activeProjectIdRef = useRef<string | null>(null);
   const projectNameInputRef = useRef<HTMLInputElement>(null);
   const videoRegenerationDialogRef = useRef<HTMLFormElement>(null);
@@ -8373,7 +8448,7 @@ function CanvasWorkspace() {
             ? [...current.slice(0, restoredIndex), restored.canvas]
             : [restored.canvas];
         });
-        setSearch("");
+        resetNodeSearchState(true);
         setRelationAnchorId(null);
         setNotice(`已撤销目录合并，恢复 ${entry.merge.sources.length} 个目录`);
         return;
@@ -8403,7 +8478,7 @@ function CanvasWorkspace() {
             ? [...current.slice(0, restoredIndex), restored.canvas]
             : [restored.canvas];
         });
-        setSearch("");
+        resetNodeSearchState(true);
         setRelationAnchorId(null);
         const discardedCopies = entry.grouping.duplicatedInputNodes.length;
         setNotice(
@@ -8482,7 +8557,7 @@ function CanvasWorkspace() {
       undoStack.current.push(entry);
       reportError(error);
     }
-  }, [flushNodePatches, makeFlowNode, replaceNodeRecord, reportError, setEdges, setNodes]);
+  }, [flushNodePatches, makeFlowNode, replaceNodeRecord, reportError, resetNodeSearchState, setEdges, setNodes]);
 
   useEffect(() => {
     const handleUndoShortcut = (event: KeyboardEvent) => {
@@ -8519,6 +8594,13 @@ function CanvasWorkspace() {
       projectId: string,
       ancestors: CanvasRecord[] = [],
       preserveFolderUndo = false,
+      options?: {
+        focusNodeId?: string;
+        preserveSearch?: string;
+        locateNotice?: string;
+        feedbackText?: string;
+        openSearchPanel?: boolean;
+      },
     ) => {
       try {
         const sequence = ++openProjectSequence.current;
@@ -8533,8 +8615,13 @@ function CanvasWorkspace() {
         });
         if (sequence !== openProjectSequence.current) return;
         const loadedAt = performance.now();
-        const viewport = readCanvasViewport(window.localStorage, projectId)
-          ?? initialCanvasViewport(snapshot.nodes, window.innerWidth, window.innerHeight);
+        const targetRecord = options?.focusNodeId
+          ? snapshot.nodes.find((record) => record.id === options.focusNodeId)
+          : undefined;
+        const viewport = targetRecord
+          ? computeNodeFocusViewport(targetRecord, window.innerWidth, window.innerHeight).viewport
+          : (readCanvasViewport(window.localStorage, projectId)
+            ?? initialCanvasViewport(snapshot.nodes, window.innerWidth, window.innerHeight));
         const savedBackground = validCanvasColor(
           window.localStorage.getItem(`infinite-canvas:canvas-background:${projectId}`),
         );
@@ -8566,11 +8653,43 @@ function CanvasWorkspace() {
         setCanvasPath([...ancestors, snapshot.canvas]);
         setProjectNameDraft(snapshot.canvas.name);
         setEditingProjectName(false);
-        setNodes(snapshot.nodes.map((record) => makeFlowNode(record)));
+        setNodes(snapshot.nodes.map((record) => ({
+          ...makeFlowNode(record),
+          selected: targetRecord ? record.id === targetRecord.id : false,
+        })));
         setEdges(snapshot.edges.map(toFlowEdge));
-        setSearch("");
+        if (targetRecord) {
+          const displayQuery = options?.preserveSearch ?? targetRecord.id;
+          setSearch(displayQuery);
+          setNodeSearchBusy(false);
+          setNodeSearchOpen(options?.openSearchPanel ?? true);
+          setNodeSearchFeedback({
+            kind: "located",
+            text: options?.feedbackText ?? "已定位",
+            query: displayQuery,
+          });
+          triggerSearchLocateHighlight(targetRecord.id);
+          setNotice(
+            options?.locateNotice
+              ?? `已定位节点：${targetRecord.title || targetRecord.kind} (${targetRecord.id})`,
+          );
+        } else if (options?.focusNodeId) {
+          const missingQuery = options.preserveSearch ?? options.focusNodeId;
+          setSearch(missingQuery);
+          setNodeSearchBusy(false);
+          setNodeSearchOpen(options.openSearchPanel ?? true);
+          setNodeSearchFeedback({
+            kind: "not-found",
+            text: "未找到节点",
+            query: missingQuery,
+          });
+          clearSearchLocateHighlight();
+          setNotice(`未找到 Node ID：${missingQuery}`);
+        } else {
+          resetNodeSearchState(true);
+          setNotice(snapshot.nodes.length ? "所有更改已保存" : "空白画布，创建第一个节点吧");
+        }
         setRelationAnchorId(null);
-        setNotice(snapshot.nodes.length ? "所有更改已保存" : "空白画布，创建第一个节点吧");
         const preparedAt = performance.now();
         requestAnimationFrame(() => requestAnimationFrame(() => {
           if (sequence !== openProjectSequence.current) return;
@@ -8582,7 +8701,7 @@ function CanvasWorkspace() {
         reportError(error);
       }
     },
-    [getViewport, flushPendingPatches, makeFlowNode, reportError, resetReactFlowGraphState, setEdges, setNodes],
+    [clearSearchLocateHighlight, flushPendingPatches, getViewport, makeFlowNode, reportError, resetNodeSearchState, resetReactFlowGraphState, setEdges, setNodes, triggerSearchLocateHighlight],
   );
 
   const openFolder = useCallback((nodeId: string) => {
@@ -8629,6 +8748,7 @@ function CanvasWorkspace() {
       activeProjectIdRef.current = null;
       setActiveProjectId(null);
       setCanvasPath([]);
+      resetNodeSearchState(true);
       setRelationAnchorId(null);
       setCanvasBackground(null);
       setNodes([]);
@@ -8637,7 +8757,7 @@ function CanvasWorkspace() {
     } catch (error) {
       reportError(error);
     }
-  }, [getViewport, flushPendingPatches, reportError, resetReactFlowGraphState, setEdges, setNodes]);
+  }, [getViewport, flushPendingPatches, reportError, resetNodeSearchState, resetReactFlowGraphState, setEdges, setNodes]);
 
   // CANVAS-012c3: a project was deleted, moved or re-shared by an admin. The
   // server only tells users whose access changed. An open project that is gone
@@ -8847,6 +8967,7 @@ function CanvasWorkspace() {
     let unlistenEdgeCreated: (() => void) | undefined;
     let unlistenEdgeUpdated: (() => void) | undefined;
     let unlistenEdgeDeleted: (() => void) | undefined;
+    let unlistenLocate: (() => void) | undefined;
 
     const load = async () => {
       try {
@@ -9144,6 +9265,11 @@ function CanvasWorkspace() {
           setNotice("内容关系已断开");
         });
         if (!mounted) { unlistenEdgeDeleted(); return; }
+        unlistenLocate = await listen<CanvasNodeLocateEvent>("canvas://node-locate", (event) => {
+          if (!mounted) return;
+          void handleRemoteNodeLocateRef.current(event.payload);
+        });
+        if (!mounted) { unlistenLocate(); return; }
       } catch (error) {
         reportError(error);
       }
@@ -9159,6 +9285,7 @@ function CanvasWorkspace() {
       unlistenEdgeCreated?.();
       unlistenEdgeUpdated?.();
       unlistenEdgeDeleted?.();
+      unlistenLocate?.();
     };
   }, [setEdges, setNodes]);
 
@@ -11140,21 +11267,6 @@ function CanvasWorkspace() {
     return () => window.removeEventListener("keydown", handleDeleteShortcut);
   }, [deleteSelectedElements]);
 
-  const matchedIds = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    if (!query) return new Set(contentNodes.map((node) => node.id));
-    return new Set(
-      contentNodes
-        .filter((node) => {
-          const record = node.data.record;
-          return `${record.title}\n${textFromContent(record.content)}\n${record.source}`
-            .toLocaleLowerCase()
-            .includes(query);
-        })
-        .map((node) => node.id),
-    );
-  }, [contentNodes, search]);
-
   useEffect(() => {
     const promptNodeIdsByText = new Map<string, Set<string>>();
     const promptNodeIdsByVersionId = new Map<string, Set<string>>();
@@ -11428,7 +11540,8 @@ function CanvasWorkspace() {
         const textInputs = previousData && nodeRecordArraysEqual(previousData.textInputs, orderedText)
           ? previousData.textInputs
           : orderedText;
-        const matched = matchedIds.has(node.id);
+        const matched = true;
+        const searchLocated = searchLocatedNodeId === node.id;
         const relationHighlighted = relationHighlightedIds.has(node.id);
         const relationPromptVersionLabel = relationHighlighted
           ? relationPromptVersionLabels.get(node.id) ?? ""
@@ -11449,6 +11562,7 @@ function CanvasWorkspace() {
           previous
           && previous.source.data === node.data
           && previousData?.matched === matched
+          && previousData.searchLocated === searchLocated
           && previousData.relationHighlighted === relationHighlighted
           && previousData.relationPromptVersionLabel === relationPromptVersionLabel
           && previousData.activeTaskCount === activeTaskCount
@@ -11475,6 +11589,7 @@ function CanvasWorkspace() {
           : {
             ...node.data,
             matched,
+            searchLocated,
             relationHighlighted,
             relationPromptVersionLabel,
             activeTaskCount,
@@ -11507,7 +11622,7 @@ function CanvasWorkspace() {
       visibleNodeCache.current = nextCache;
       return results;
     },
-    [activeComfyTaskCounts, contentNodes, edges, relations, queuePositions, colab.nodeContext, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, matchedIds, nodes, relationHighlightedIds, relationPromptVersionLabels, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
+    [activeComfyTaskCounts, contentNodes, edges, relations, queuePositions, colab.nodeContext, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, searchLocatedNodeId, nodes, relationHighlightedIds, relationPromptVersionLabels, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
   );
 
   const updateGuideOverlays = useCallback((nextAlignment: AlignmentGuide[], nextSpacing: SpacingGuide[]) => {
@@ -11611,15 +11726,275 @@ function CanvasWorkspace() {
     restoreMultiSelectionOutline();
   }, [persistPatch, restoreMultiSelectionOutline, setNodes, updateGuideOverlays]);
 
-  const focusFirstMatch = () => {
-    const node = nodes.find((candidate) => matchedIds.has(candidate.id));
-    if (!node) return;
-    void setCenter(
-      node.position.x + (node.width ?? 320) / 2,
-      node.position.y + (node.height ?? 240) / 2,
-      { zoom: 1, duration: 350 },
+  const focusCanvasNodeRecord = useCallback((
+    target: CanvasFlowNode,
+    options?: {
+      searchQuery?: string;
+      feedbackText?: string;
+      matchIndex?: number;
+      matchCount?: number;
+      noticeText?: string;
+    },
+  ) => {
+    const width = target.measured?.width ?? target.width ?? target.data.record.width ?? 320;
+    const height = target.measured?.height ?? target.height ?? target.data.record.height ?? 240;
+    const { centerX, centerY, zoom } = computeNodeFocusViewport(
+      { x: target.position.x, y: target.position.y, width, height },
+      window.innerWidth,
+      window.innerHeight,
     );
-  };
+    setRelationAnchorId(null);
+    flowStore.setState({ nodesSelectionActive: false });
+    setNodes((current) => current.map((node) => ({
+      ...node,
+      selected: node.id === target.id,
+    })));
+    void setCenter(centerX, centerY, { zoom, duration: 350 });
+    triggerSearchLocateHighlight(target.id);
+    const query = options?.searchQuery ?? target.id;
+    const matchCount = options?.matchCount ?? 1;
+    const matchIndex = options?.matchIndex ?? 0;
+    const feedbackText = options?.feedbackText
+      ?? (matchCount > 1 ? `已定位 ${matchIndex + 1}/${matchCount}` : "已定位");
+    setNodeSearchFeedback({
+      kind: "located",
+      text: feedbackText,
+      query,
+      matchIndex,
+      matchCount,
+    });
+    setNotice(
+      options?.noticeText
+        ?? `已定位节点：${target.data.record.title || target.data.record.kind} (${target.id})`,
+    );
+  }, [flowStore, setCenter, setNodes, triggerSearchLocateHighlight]);
+
+  const searchAndLocateNodeById = useCallback(async () => {
+    const normalizedQuery = normalizeNodeIdSearchQuery(search);
+    if (!normalizedQuery || normalizedQuery.toLowerCase() === "n/a") {
+      setNodeSearchFeedback({
+        kind: "empty",
+        text: "请输入 Node ID",
+        query: normalizedQuery,
+      });
+      setNotice("请输入要定位的 Node ID");
+      nodeSearchInputRef.current?.focus();
+      return;
+    }
+
+    const sequence = ++nodeSearchSequenceRef.current;
+    const localResult = findNodesByIdQuery(nodesSnapshot.current, normalizedQuery);
+    if (localResult.matches.length > 0) {
+      const canCycle = nodeSearchFeedback?.kind === "located"
+        && nodeSearchFeedback.query === normalizedQuery
+        && localResult.matches.length > 1;
+      const nextIndex = canCycle
+        ? ((nodeSearchFeedback.matchIndex ?? 0) + 1) % localResult.matches.length
+        : 0;
+      const target = localResult.matches[nextIndex];
+      focusCanvasNodeRecord(target, {
+        searchQuery: normalizedQuery,
+        matchIndex: nextIndex,
+        matchCount: localResult.matches.length,
+      });
+      return;
+    }
+
+    const folderQueue: Array<{ canvasId: string; ancestors: CanvasRecord[] }> = [];
+    for (const node of nodesSnapshot.current) {
+      const record = node.data.record;
+      const childCanvasId = typeof record.content.childCanvasId === "string"
+        ? record.content.childCanvasId
+        : "";
+      if (record.kind === "folder" && childCanvasId) {
+        folderQueue.push({ canvasId: childCanvasId, ancestors: [...canvasPath] });
+      }
+    }
+
+    if (folderQueue.length > 0) {
+      setNodeSearchBusy(true);
+      try {
+        const visited = new Set<string>(canvasPath.map((canvas) => canvas.id));
+        let partialMatch: {
+          canvas: CanvasRecord;
+          ancestors: CanvasRecord[];
+          node: NodeRecord;
+        } | null = null;
+        let exactMatch: {
+          canvas: CanvasRecord;
+          ancestors: CanvasRecord[];
+          node: NodeRecord;
+        } | null = null;
+
+        while (folderQueue.length > 0 && visited.size < 64) {
+          if (sequence !== nodeSearchSequenceRef.current) return;
+          const next = folderQueue.shift()!;
+          if (visited.has(next.canvasId)) continue;
+          visited.add(next.canvasId);
+          const snapshot = await invoke<WorkspaceSnapshot>("inspect_workspace", {
+            canvasId: next.canvasId,
+          });
+          if (sequence !== nodeSearchSequenceRef.current) return;
+
+          const subResult = findNodesByIdQuery(snapshot.nodes, normalizedQuery);
+          if (subResult.matches.length > 0) {
+            if (subResult.mode !== "partial") {
+              exactMatch = {
+                canvas: snapshot.canvas,
+                ancestors: next.ancestors,
+                node: subResult.matches[0],
+              };
+              break;
+            }
+            if (!partialMatch) {
+              partialMatch = {
+                canvas: snapshot.canvas,
+                ancestors: next.ancestors,
+                node: subResult.matches[0],
+              };
+            }
+          }
+
+          for (const childNode of snapshot.nodes) {
+            const childId = typeof childNode.content.childCanvasId === "string"
+              ? childNode.content.childCanvasId
+              : "";
+            if (childNode.kind === "folder" && childId && !visited.has(childId)) {
+              folderQueue.push({
+                canvasId: childId,
+                ancestors: [...next.ancestors, snapshot.canvas],
+              });
+            }
+          }
+        }
+
+        const found = exactMatch ?? partialMatch;
+        if (found) {
+          await openProject(found.canvas.id, found.ancestors, true, {
+            focusNodeId: found.node.id,
+            preserveSearch: normalizedQuery,
+            feedbackText: "子画布",
+            openSearchPanel: true,
+            locateNotice: `已在子画布“${found.canvas.name}”中定位节点：${found.node.title || found.node.kind} (${found.node.id})`,
+          });
+          return;
+        }
+      } catch (error) {
+        reportError(error);
+        return;
+      } finally {
+        if (sequence === nodeSearchSequenceRef.current) {
+          setNodeSearchBusy(false);
+        }
+      }
+    }
+
+    if (sequence !== nodeSearchSequenceRef.current) return;
+    setNodeSearchFeedback({
+      kind: "not-found",
+      text: "未找到节点",
+      query: normalizedQuery,
+    });
+    setNotice(`未找到 Node ID：${normalizedQuery}`);
+    nodeSearchInputRef.current?.focus();
+    nodeSearchInputRef.current?.select();
+  }, [canvasPath, focusCanvasNodeRecord, nodeSearchFeedback, openProject, reportError, search]);
+
+  const handleRemoteNodeLocate = useCallback(async (payload: CanvasNodeLocateEvent) => {
+    if (!payload || typeof payload.nodeId !== "string" || typeof payload.canvasId !== "string") {
+      return;
+    }
+    const sequence = ++nodeSearchSequenceRef.current;
+    const displayQuery = normalizeNodeIdSearchQuery(payload.query || payload.nodeId) || payload.nodeId;
+    setNodeSearchOpen(true);
+    setNodeSearchBusy(false);
+    setSearch(displayQuery);
+
+    if (activeProjectIdRef.current === payload.canvasId) {
+      let target = nodesSnapshot.current.find((node) => node.id === payload.nodeId);
+      if (!target) {
+        try {
+          const snapshot = await invoke<WorkspaceSnapshot>("inspect_workspace", {
+            canvasId: payload.canvasId,
+          });
+          if (
+            sequence !== nodeSearchSequenceRef.current
+            || activeProjectIdRef.current !== payload.canvasId
+          ) {
+            return;
+          }
+          const missingRecord = snapshot.nodes.find((record) => record.id === payload.nodeId);
+          if (missingRecord) {
+            const flowNode = makeFlowNode(missingRecord);
+            setNodes((current) => (
+              current.some((node) => node.id === missingRecord.id)
+                ? current
+                : [...current, flowNode]
+            ));
+            target = flowNode;
+          }
+        } catch {
+          // Ignore sync lookup error and fall through to not-found feedback.
+        }
+      }
+      if (!target) {
+        setNodeSearchFeedback({
+          kind: "not-found",
+          text: "未找到节点",
+          query: displayQuery,
+        });
+        setNotice(`未找到 Node ID：${displayQuery}`);
+        return;
+      }
+      focusCanvasNodeRecord(target, {
+        searchQuery: displayQuery,
+        feedbackText: "已定位",
+        noticeText: `已同步定位节点：${target.data.record.title || payload.title || target.data.record.kind} (${target.id})`,
+      });
+      return;
+    }
+
+    const isChildOfActive = (payload.ancestors ?? []).some(
+      (ancestor) => ancestor.id === activeProjectIdRef.current,
+    );
+    if (isChildOfActive || payload.openCanvas !== false) {
+      await openProject(payload.canvasId, payload.ancestors ?? [], true, {
+        focusNodeId: payload.nodeId,
+        preserveSearch: displayQuery,
+        feedbackText: "已定位",
+        openSearchPanel: true,
+        locateNotice: `已同步跳转并定位节点：${payload.title || payload.kind || payload.nodeId} (${payload.nodeId})`,
+      });
+    }
+  }, [focusCanvasNodeRecord, makeFlowNode, openProject, setNodes]);
+  handleRemoteNodeLocateRef.current = handleRemoteNodeLocate;
+
+  useEffect(() => {
+    const handleFindNodeShortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.repeat) {
+        return;
+      }
+      if (event.key.toLowerCase() !== "f") return;
+      if (!activeProjectId || settingsOpen || !SHOW_NODE_SEARCH) return;
+      if (document.querySelector(".expanded-editor-backdrop")) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement
+        && target !== nodeSearchInputRef.current
+        && (target.isContentEditable || target.matches("input, textarea, select"))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setNodeSearchOpen(true);
+      window.requestAnimationFrame(() => {
+        nodeSearchInputRef.current?.focus();
+        nodeSearchInputRef.current?.select();
+      });
+    };
+    window.addEventListener("keydown", handleFindNodeShortcut);
+    return () => window.removeEventListener("keydown", handleFindNodeShortcut);
+  }, [activeProjectId, settingsOpen]);
 
   const copyApiAddress = async () => {
     if (!runtime) return;
@@ -12539,15 +12914,118 @@ function CanvasWorkspace() {
           >
             {hideUnselectedEdges ? <Unlink2 size={14} /> : <Link2 size={14} />}
           </ControlButton>
+          {SHOW_NODE_SEARCH && (
+            <ControlButton
+              className="canvas-node-search-toggle"
+              aria-label="按 Node ID 搜索节点"
+              aria-pressed={nodeSearchOpen}
+              aria-expanded={nodeSearchOpen}
+              onClick={() => {
+                setNodeSearchOpen((open) => {
+                  const next = !open;
+                  if (!next) {
+                    setNodeSearchFeedback((prev) => (prev && prev.kind !== "located" ? null : prev));
+                  }
+                  return next;
+                });
+              }}
+              title={nodeSearchOpen ? "收起 Node ID 搜索框" : "按 Node ID 搜索定位节点 (Ctrl+F)"}
+            >
+              <Search size={14} />
+            </ControlButton>
+          )}
         </Controls>
+        {SHOW_NODE_SEARCH && nodeSearchOpen && (
+          <Panel position="bottom-left" className="toolbar-panel node-id-search-panel nodrag nopan">
+            <form
+              className="node-id-search-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void searchAndLocateNodeById();
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <label className={`search-field node-id-search-field${nodeSearchFeedback?.kind === "not-found" || nodeSearchFeedback?.kind === "empty" ? " is-error" : ""}`}>
+                <Search size={14} aria-hidden="true" />
+                <input
+                  ref={nodeSearchInputRef}
+                  type="text"
+                  value={search}
+                  onChange={(event) => {
+                    setSearch(event.currentTarget.value);
+                    setNodeSearchFeedback((prev) => (prev && prev.kind !== "located" ? null : prev));
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      if (search || nodeSearchFeedback) {
+                        resetNodeSearchState(false);
+                      } else {
+                        setNodeSearchOpen(false);
+                      }
+                    }
+                  }}
+                  placeholder="输入 Node ID 定位节点"
+                  aria-label="输入 Node ID 搜索节点"
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="node-id-search-clear"
+                    onClick={() => {
+                      resetNodeSearchState(false);
+                      nodeSearchInputRef.current?.focus();
+                    }}
+                    title="清空搜索"
+                    aria-label="清空搜索"
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </label>
+              <button
+                type="submit"
+                className="node-id-search-submit"
+                disabled={nodeSearchBusy}
+                title="按 Node ID 定位节点"
+              >
+                {nodeSearchBusy ? "定位中…" : "搜索"}
+              </button>
+              {nodeSearchFeedback?.text && (
+                <span
+                  className={`node-id-search-status is-${nodeSearchFeedback.kind}`}
+                  role="status"
+                >
+                  {nodeSearchFeedback.text}
+                </span>
+              )}
+              <button
+                type="button"
+                className="node-id-search-close"
+                onClick={() => setNodeSearchOpen(false)}
+                title="收起搜索框"
+                aria-label="收起搜索框"
+              >
+                <X size={14} />
+              </button>
+            </form>
+          </Panel>
+        )}
         <Panel position="bottom-right" className="canvas-minimap-panel">
         {!minimapHidden && <MiniMap
           position="bottom-right"
           pannable
           zoomable
-          nodeClassName={(node) => isHighlightedMinimapVideo((node.data as CanvasNodeData | undefined)?.record)
-            ? "minimap-video-pulse" : ""}
+          nodeClassName={(node) => (
+            node.id === searchLocatedNodeId || isHighlightedMinimapVideo((node.data as CanvasNodeData | undefined)?.record)
+              ? "minimap-video-pulse"
+              : ""
+          )}
           nodeColor={(node) => {
+            if (node.id === searchLocatedNodeId) return theme === "light" ? "#6d5bd0" : "#ffffff";
             const record = (node.data as CanvasNodeData | undefined)?.record;
             if (isHighlightedMinimapVideo(record)) return "#ffffff";
             return (
@@ -12652,24 +13130,6 @@ function CanvasWorkspace() {
             ) : <span className="active-project-subtitle">SuCanvas · Project</span>}
           </div>
         </Panel>
-
-        {SHOW_NODE_SEARCH && (
-          <Panel position="top-center" className="toolbar-panel">
-            <label className="search-field">
-              <Search size={15} />
-              <input
-                value={search}
-                onChange={(event) => setSearch(event.currentTarget.value)}
-                onKeyDown={(event) => event.key === "Enter" && focusFirstMatch()}
-                placeholder="搜索节点"
-              />
-              {search && (
-                <button onClick={() => setSearch("")} title="清空搜索"><X size={13} /></button>
-              )}
-            </label>
-            {search && <span className="match-count">{matchedIds.size} 个结果</span>}
-          </Panel>
-        )}
 
         <Panel position="top-right" className="api-panel">
           {(canvasReadOnly || editingOthersCanvas) && activeCanvasRecord && (

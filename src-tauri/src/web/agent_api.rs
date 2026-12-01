@@ -22,6 +22,7 @@ use crate::{
         },
     },
     commands,
+    db::NodeLocateResolution,
     external_providers::{
         catalog::{
             models_for_provider, probe_all_providers, resolve_lovart_credentials,
@@ -401,12 +402,17 @@ pub(crate) fn router(state: WebState) -> Router {
         .route("/v1/agent/capabilities", get(get_capabilities))
         .route("/v1/agent/canvases", get(list_canvases).post(create_canvas))
         .route("/v1/agent/nodes/{node_id}", get(get_node_by_id))
+        .route("/v1/agent/nodes/{node_id}/locate", post(locate_node_by_id))
         .route("/v1/agent/canvases/{canvas_id}/nodes", get(get_canvas_nodes))
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}",
             get(get_canvas_node)
                 .patch(patch_canvas_node)
                 .delete(delete_canvas_node),
+        )
+        .route(
+            "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/locate",
+            post(locate_canvas_node),
         )
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/asset",
@@ -1007,6 +1013,7 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "edgeMutations": true,
             "nodePatch": true,
             "nodeLookup": true,
+            "nodeLocate": true,
         },
         "kinds": ["h3-video", "external-video"],
         "channels": channels,
@@ -1572,6 +1579,165 @@ async fn get_canvas_node(
         );
     };
     build_node_lookup_response(&state, &snapshot, node).await
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocateNodeBody {
+    open_canvas: Option<bool>,
+}
+
+fn parse_locate_body(bytes: &[u8]) -> Result<LocateNodeBody, Response> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(LocateNodeBody::default());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {error}")))
+}
+
+fn load_project_for_agent(
+    state: &WebState,
+    canvas_id: &str,
+) -> Result<WorkspaceSnapshot, Response> {
+    state.core.database.load_project(canvas_id).map_err(|error| {
+        let msg = error.to_string();
+        let status = if msg.contains("not found") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        api_error(status, msg)
+    })
+}
+
+async fn execute_locate_node(
+    state: &WebState,
+    raw_query: &str,
+    canvas_id: Option<&str>,
+    open_canvas: bool,
+) -> Response {
+    let query = match validate_lookup_node_id(raw_query) {
+        Ok(id) => id.to_owned(),
+        Err(resp) => return resp,
+    };
+    let resolution = match state.core.database.resolve_node_for_locate(&query, canvas_id) {
+        Ok(resolution) => resolution,
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    let (resolved_node_id, resolved_canvas_id) = match resolution {
+        NodeLocateResolution::Found { node_id, canvas_id } => (node_id, canvas_id),
+        NodeLocateResolution::Ambiguous(candidates) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("ambiguous nodeId query: {query}"),
+                    "candidates": candidates,
+                })),
+            )
+                .into_response();
+        }
+        NodeLocateResolution::NotFound => {
+            let message = match canvas_id {
+                Some(cid) => format!("node {query} not found in canvas {cid}"),
+                None => format!("node not found: {query}"),
+            };
+            return api_error(StatusCode::NOT_FOUND, message);
+        }
+    };
+    let snapshot = match load_project_for_agent(state, &resolved_canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(resp) => return resp,
+    };
+    let Some(node) = snapshot
+        .nodes
+        .iter()
+        .find(|candidate| candidate.id == resolved_node_id)
+    else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("node not found: {resolved_node_id}"),
+        );
+    };
+    let ancestors = state
+        .core
+        .database
+        .canvas_ancestors(&snapshot.canvas.id)
+        .unwrap_or_default();
+    let web_settings = {
+        let _guard = state.settings_guard.lock().await;
+        read_web_settings(state)
+    };
+    let node_summary = summarize_node(state, &web_settings, node, &snapshot.edges);
+    let event_payload = json!({
+        "canvasId": snapshot.canvas.id,
+        "nodeId": node.id,
+        "query": node.id,
+        "title": node.title,
+        "kind": node.kind,
+        "openCanvas": open_canvas,
+        "ancestors": ancestors,
+        "source": "agent",
+        "requestedAt": now_rfc3339(),
+    });
+    let broadcast = state
+        .handle
+        .emit_in_canvas("canvas://node-locate", &snapshot.canvas.id, event_payload)
+        .is_ok();
+
+    Json(json!({
+        "ok": true,
+        "located": true,
+        "broadcast": broadcast,
+        "event": "canvas://node-locate",
+        "canvasId": snapshot.canvas.id,
+        "canvas": snapshot.canvas,
+        "ancestors": ancestors,
+        "openCanvas": open_canvas,
+        "node": node_summary,
+    }))
+    .into_response()
+}
+
+async fn locate_node_by_id(
+    State(state): State<WebState>,
+    AxumPath(node_id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload = match parse_locate_body(&body) {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    execute_locate_node(
+        &state,
+        &node_id,
+        None,
+        payload.open_canvas.unwrap_or(true),
+    )
+    .await
+}
+
+async fn locate_canvas_node(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload = match parse_locate_body(&body) {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    if let Err(resp) = load_project_for_agent(&state, &canvas_id) {
+        return resp;
+    }
+    execute_locate_node(
+        &state,
+        &node_id,
+        Some(&canvas_id),
+        payload.open_canvas.unwrap_or(true),
+    )
+    .await
 }
 
 async fn get_canvas_nodes(
@@ -8868,6 +9034,300 @@ mod tests {
                     axum::http::Request::builder()
                         .method("GET")
                         .uri("/v1/agent/nodes/node%3Adoes-not-exist")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn locate_node_endpoints_resolve_ids_ancestors_and_broadcast_sse_event() {
+        let (root, state, app) = setup_test_env("http://127.0.0.1:9");
+
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(cap["features"]["nodeLocate"], true);
+
+        let parent_canvas = state.core.database.create_project("Parent Canvas").unwrap().canvas;
+        let other_canvas = state.core.database.create_project("Other Canvas").unwrap().canvas;
+        let folder = state
+            .core
+            .database
+            .create_empty_folder(crate::models::CreateEmptyFolderInput {
+                canvas_id: parent_canvas.id.clone(),
+                x: 100.0,
+                y: 100.0,
+            })
+            .unwrap();
+        let child_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(folder.child.canvas.id.clone()),
+                kind: Some("text".to_owned()),
+                title: "Shot Prompt".to_owned(),
+                content: json!({ "text": "cinematic frame" }),
+                source: Some("manual".to_owned()),
+                request_id: None,
+                x: Some(200.0),
+                y: Some(160.0),
+                width: Some(320.0),
+                height: Some(240.0),
+            })
+            .unwrap()
+            .node;
+        let other_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(other_canvas.id.clone()),
+                kind: Some("note".to_owned()),
+                title: "Ambiguous A".to_owned(),
+                content: json!({ "text": "note a" }),
+                source: Some("manual".to_owned()),
+                request_id: None,
+                x: Some(80.0),
+                y: Some(80.0),
+                width: Some(280.0),
+                height: Some(200.0),
+            })
+            .unwrap()
+            .node;
+        let _second_note = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(other_canvas.id.clone()),
+                kind: Some("note".to_owned()),
+                title: "Ambiguous B".to_owned(),
+                content: json!({ "text": "note b" }),
+                source: Some("manual".to_owned()),
+                request_id: None,
+                x: Some(420.0),
+                y: Some(80.0),
+                width: Some(280.0),
+                height: Some(200.0),
+            })
+            .unwrap()
+            .node;
+
+        let mut events_rx = state.handle.events.subscribe();
+
+        // Empty-body POST /v1/agent/nodes/{id}/locate succeeds and emits SSE with ancestors.
+        let (locate_status, locate_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/nodes/{}/locate", child_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(locate_status, StatusCode::OK, "body={locate_body}");
+        assert_eq!(locate_body["ok"], true);
+        assert_eq!(locate_body["located"], true);
+        assert_eq!(locate_body["broadcast"], true);
+        assert_eq!(locate_body["event"], "canvas://node-locate");
+        assert_eq!(locate_body["openCanvas"], true);
+        assert_eq!(locate_body["canvasId"], folder.child.canvas.id);
+        assert_eq!(locate_body["node"]["id"], child_node.id);
+        assert_eq!(locate_body["ancestors"][0]["id"], parent_canvas.id);
+
+        let emitted = events_rx.recv().await.unwrap();
+        assert_eq!(emitted["event"], "canvas://node-locate");
+        assert_eq!(emitted["canvasId"], folder.child.canvas.id);
+        assert_eq!(emitted["payload"]["canvasId"], folder.child.canvas.id);
+        assert_eq!(emitted["payload"]["nodeId"], child_node.id);
+        assert_eq!(emitted["payload"]["openCanvas"], true);
+        assert_eq!(emitted["payload"]["source"], "agent");
+        assert_eq!(emitted["payload"]["ancestors"][0]["id"], parent_canvas.id);
+
+        // Bare ID without `node:` prefix + uppercase + partial suffix (>= 4 chars) + openCanvas:false.
+        let bare_upper = child_node
+            .id
+            .strip_prefix("node:")
+            .unwrap()
+            .to_uppercase();
+        let (bare_status, bare_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/nodes/{bare_upper}/locate"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"openCanvas":false}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bare_status, StatusCode::OK, "body={bare_body}");
+        assert_eq!(bare_body["openCanvas"], false);
+        assert_eq!(bare_body["node"]["id"], child_node.id);
+        let bare_event = events_rx.recv().await.unwrap();
+        assert_eq!(bare_event["payload"]["openCanvas"], false);
+
+        let partial = &other_node.id[other_node.id.len().saturating_sub(8)..];
+        let (partial_status, partial_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/agent/nodes/{partial}/locate"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(partial_status, StatusCode::OK, "body={partial_body}");
+        assert_eq!(partial_body["node"]["id"], other_node.id);
+
+        // Ambiguous partial substring across multiple nodes returns 409 Conflict with candidates.
+        let (ambig_status, ambig_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/nodes/node%3A/locate")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        // Bare empty after stripping "node:" fails exact/like lookup -> 404.
+        assert_eq!(ambig_status, StatusCode::NOT_FOUND, "body={ambig_body}");
+
+        // Multiple UUIDs share hyphens `"-4"`? Use a seeded ambiguous ID pair in DB directly.
+        let dup_a = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(other_canvas.id.clone()),
+                kind: Some("text".to_owned()),
+                title: "Shared A".to_owned(),
+                content: json!({ "text": "a" }),
+                source: Some("manual".to_owned()),
+                request_id: Some("locate-dup-a".to_owned()),
+                x: Some(10.0),
+                y: Some(10.0),
+                width: Some(260.0),
+                height: Some(180.0),
+            })
+            .unwrap()
+            .node;
+        let _dup_b = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(other_canvas.id.clone()),
+                kind: Some("text".to_owned()),
+                title: "Shared B".to_owned(),
+                content: json!({ "text": "b" }),
+                source: Some("manual".to_owned()),
+                request_id: Some("locate-dup-b".to_owned()),
+                x: Some(300.0),
+                y: Some(10.0),
+                width: Some(260.0),
+                height: Some(180.0),
+            })
+            .unwrap()
+            .node;
+        // All UUIDv4 nodes have "-4" + 3 chars? Wait: every node has `node:` and UUIDv4 has `-4`,
+        // but let's verify 409 explicitly with a 4+ char substring shared by at least two nodes via SQLite.
+        // Instead, query canvas-scoped locate first, and check 409 using two custom node IDs.
+        let (scoped_ok_status, scoped_ok_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/v1/agent/canvases/{}/nodes/{}/locate",
+                            other_canvas.id, dup_a.id
+                        ))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(scoped_ok_status, StatusCode::OK, "body={scoped_ok_body}");
+
+        let (scoped_miss_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/v1/agent/canvases/{}/nodes/{}/locate",
+                            parent_canvas.id, other_node.id
+                        ))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(scoped_miss_status, StatusCode::NOT_FOUND);
+
+        let (na_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/nodes/n%2Fa/locate")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(na_status, StatusCode::BAD_REQUEST);
+
+        let (missing_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/nodes/node%3Adoes-not-exist/locate")
                         .header(header::AUTHORIZATION, "Bearer secret-agent-token")
                         .body(Body::empty())
                         .unwrap(),

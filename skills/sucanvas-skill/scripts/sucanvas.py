@@ -592,6 +592,26 @@ def cmd_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, An
     return _http_json(settings, "GET", f"/v1/agent/nodes/{nid}")
 
 
+def cmd_locate(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    node_id = _validate_node_id(args.node_id)
+    nid = urllib.parse.quote(node_id, safe="")
+    payload = {"openCanvas": not bool(args.no_open_canvas)}
+    if args.canvas_id and args.canvas_id.strip():
+        cid = urllib.parse.quote(args.canvas_id.strip(), safe="")
+        return _http_json(
+            settings,
+            "POST",
+            f"/v1/agent/canvases/{cid}/nodes/{nid}/locate",
+            json_body=payload,
+        )
+    return _http_json(
+        settings,
+        "POST",
+        f"/v1/agent/nodes/{nid}/locate",
+        json_body=payload,
+    )
+
+
 def cmd_upload(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
     file_path = pathlib.Path(args.file).expanduser()
     if not file_path.is_file():
@@ -1184,6 +1204,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_node.add_argument("--node-id", required=True, help="Target node ID")
     p_node.add_argument("--canvas-id", help="Optional canvas ID to verify membership")
     p_node.set_defaults(func=cmd_node)
+
+    p_locate = sub.add_parser(
+        "locate",
+        help="Search and focus/highlight a node by ID in the open SuCanvas UI via SSE",
+        parents=[common],
+    )
+    p_locate.add_argument("--node-id", required=True, help="Full or partial node ID to locate")
+    p_locate.add_argument("--canvas-id", help="Optional canvas ID to restrict lookup")
+    p_locate.add_argument(
+        "--no-open-canvas",
+        action="store_true",
+        help="Only focus if the target canvas (or its parent) is already open; avoid switching from another canvas",
+    )
+    p_locate.set_defaults(func=cmd_locate)
 
     p_upload = sub.add_parser("upload", help="Upload reference image/audio/video asset", parents=[common])
     p_upload.add_argument("--file", required=True, help="Local asset file path")

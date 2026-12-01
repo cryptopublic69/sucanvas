@@ -59,6 +59,10 @@ def make_handler(state: MockState):
                     200,
                     {
                         "ok": True,
+                        "features": {
+                            "nodeLookup": True,
+                            "nodeLocate": True,
+                        },
                         "presets": {
                             "local": {
                                 "defaultPresetId": "p1",
@@ -213,6 +217,41 @@ def make_handler(state: MockState):
                 data = json.loads(body.decode("utf-8"))
                 state.requests.append(("POST", self.path, data))
                 self._send_json(201, {"ok": True, "created": True, "edge": {"id": "edge:1", **data}})
+            elif self.path.startswith("/v1/agent/nodes/") and self.path.endswith("/locate"):
+                raw_id = self.path[len("/v1/agent/nodes/") : -len("/locate")]
+                node_id = raw_id.replace("%3A", ":")
+                data = json.loads(body.decode("utf-8")) if body else {}
+                state.requests.append(("POST", self.path, data))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "located": True,
+                        "broadcast": True,
+                        "event": "canvas://node-locate",
+                        "canvasId": "canvas:1",
+                        "openCanvas": data.get("openCanvas", True),
+                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "image", "title": "Ref"},
+                    },
+                )
+            elif self.path.startswith("/v1/agent/canvases/") and self.path.endswith("/locate") and "/nodes/" in self.path:
+                prefix, rest = self.path.split("/nodes/", 1)
+                raw_id = rest[: -len("/locate")]
+                node_id = raw_id.replace("%3A", ":")
+                data = json.loads(body.decode("utf-8")) if body else {}
+                state.requests.append(("POST", self.path, data))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "located": True,
+                        "broadcast": True,
+                        "event": "canvas://node-locate",
+                        "canvasId": "canvas:1",
+                        "openCanvas": data.get("openCanvas", True),
+                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "text", "title": "S01"},
+                    },
+                )
             else:
                 self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -761,6 +800,50 @@ class TestSucanvasCli(unittest.TestCase):
         bad2 = run_cli(["submit", "--canvas-id", "canvas:1", "--prompt", "x", "--image", "n/a"], self.env)
         self.assertNotEqual(bad2.returncode, 0)
         self.assertIn("n/a", bad2.stderr)
+
+    def test_locate_node_command_global_and_scoped(self) -> None:
+        run_cli(
+            [
+                "config",
+                "init",
+                "--base-url",
+                self.base_url,
+                "--token",
+                self.state.token,
+                "--download-dir",
+                str(self.dl_dir),
+            ],
+            self.env,
+        )
+
+        loc1 = run_cli(["locate", "--node-id", "node:old"], self.env)
+        self.assertEqual(loc1.returncode, 0, loc1.stderr)
+        loc1_data = json.loads(loc1.stdout)
+        self.assertTrue(loc1_data["located"])
+        self.assertTrue(loc1_data["broadcast"])
+        self.assertTrue(loc1_data["openCanvas"])
+        self.assertEqual(loc1_data["node"]["id"], "node:old")
+        self.assertEqual(
+            self.state.requests[-1],
+            ("POST", "/v1/agent/nodes/node%3Aold/locate", {"openCanvas": True}),
+        )
+
+        loc2 = run_cli(
+            ["locate", "--canvas-id", "canvas:1", "--node-id", "node:text-1", "--no-open-canvas"],
+            self.env,
+        )
+        self.assertEqual(loc2.returncode, 0, loc2.stderr)
+        loc2_data = json.loads(loc2.stdout)
+        self.assertFalse(loc2_data["openCanvas"])
+        self.assertEqual(loc2_data["node"]["id"], "node:text-1")
+        self.assertEqual(
+            self.state.requests[-1],
+            ("POST", "/v1/agent/canvases/canvas%3A1/nodes/node%3Atext-1/locate", {"openCanvas": False}),
+        )
+
+        bad_loc = run_cli(["locate", "--node-id", "n/a"], self.env)
+        self.assertNotEqual(bad_loc.returncode, 0)
+        self.assertIn("n/a", bad_loc.stderr)
 
 
 if __name__ == "__main__":

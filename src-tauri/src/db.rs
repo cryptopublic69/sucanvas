@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -76,6 +76,14 @@ pub struct SetNodeInputsResult {
     pub created_edges: Vec<EdgeRecord>,
     pub incoming_edges: Vec<EdgeRecord>,
     pub incoming_node_ids: Vec<String>,
+}
+
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeLocateResolution {
+    Found { node_id: String, canvas_id: String },
+    Ambiguous(Vec<String>),
+    NotFound,
 }
 
 #[derive(Clone)]
@@ -402,6 +410,132 @@ impl Database {
     pub fn node_canvas_id(&self, id: &str) -> CanvasResult<Option<String>> {
         Ok(get_node_by_id(&*self.lock()?, id)?.map(|node| node.canvas_id))
     }
+
+    #[cfg_attr(feature = "desktop", allow(dead_code))]
+    pub fn canvas_ancestors(&self, canvas_id: &str) -> CanvasResult<Vec<CanvasRecord>> {
+        let connection = self.lock()?;
+        let mut ancestors = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(canvas_id.to_owned());
+        let mut current = canvas_id.to_owned();
+
+        while let Some(parent_canvas_id) = connection
+            .query_row(
+                "SELECT nodes.canvas_id
+                 FROM canvas_folders
+                 JOIN nodes ON nodes.id = canvas_folders.folder_node_id
+                 WHERE canvas_folders.child_canvas_id = ?1",
+                [&current],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if !visited.insert(parent_canvas_id.clone()) {
+                break;
+            }
+            let parent_record = connection
+                .query_row(
+                    "SELECT id, name, is_private, preview_image_path, created_at, updated_at
+                     FROM canvases
+                     WHERE id = ?1",
+                    [&parent_canvas_id],
+                    |row| {
+                        Ok(CanvasRecord {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            is_private: row.get::<_, i64>(2)? != 0,
+                            preview_image_path: row
+                                .get::<_, Option<String>>(3)?
+                                .map(|path| crate::portable::load_path(&path)),
+                            created_at: row.get(4)?,
+                            updated_at: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(record) = parent_record else {
+                break;
+            };
+            current = record.id.clone();
+            ancestors.push(record);
+        }
+
+        ancestors.reverse();
+        Ok(ancestors)
+    }
+
+    #[cfg_attr(feature = "desktop", allow(dead_code))]
+    pub fn resolve_node_for_locate(
+        &self,
+        raw_query: &str,
+        canvas_id: Option<&str>,
+    ) -> CanvasResult<NodeLocateResolution> {
+        let cleaned = raw_query
+            .trim()
+            .trim_matches(|ch| matches!(ch, '`' | '"' | '\''))
+            .trim();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("n/a") {
+            return Ok(NodeLocateResolution::NotFound);
+        }
+        let bare = if cleaned.len() >= 5 && cleaned[..5].eq_ignore_ascii_case("node:") {
+            &cleaned[5..]
+        } else {
+            cleaned
+        };
+        let connection = self.lock()?;
+
+        if let Some((node_id, resolved_canvas)) =
+            query_locate_exact(&connection, "id = ?1", cleaned, canvas_id)?
+        {
+            return Ok(NodeLocateResolution::Found {
+                node_id,
+                canvas_id: resolved_canvas,
+            });
+        }
+        if let Some((node_id, resolved_canvas)) =
+            query_locate_exact(&connection, "LOWER(id) = LOWER(?1)", cleaned, canvas_id)?
+        {
+            return Ok(NodeLocateResolution::Found {
+                node_id,
+                canvas_id: resolved_canvas,
+            });
+        }
+        if !bare.is_empty() {
+            let prefixed = format!("node:{bare}");
+            for candidate in [prefixed.as_str(), bare] {
+                if let Some((node_id, resolved_canvas)) =
+                    query_locate_exact(&connection, "LOWER(id) = LOWER(?1)", candidate, canvas_id)?
+                {
+                    return Ok(NodeLocateResolution::Found {
+                        node_id,
+                        canvas_id: resolved_canvas,
+                    });
+                }
+            }
+        }
+        if bare.len() >= 4 {
+            let escaped = bare
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{}%", escaped.to_lowercase());
+            let matches = query_locate_like(&connection, &pattern, canvas_id)?;
+            if matches.len() == 1 {
+                let (node_id, resolved_canvas) = matches.into_iter().next().unwrap();
+                return Ok(NodeLocateResolution::Found {
+                    node_id,
+                    canvas_id: resolved_canvas,
+                });
+            }
+            if matches.len() > 1 {
+                return Ok(NodeLocateResolution::Ambiguous(
+                    matches.into_iter().map(|(id, _)| id).collect(),
+                ));
+            }
+        }
+        Ok(NodeLocateResolution::NotFound)
+    }
+
     pub fn edge_canvas_id(&self, id: &str) -> CanvasResult<Option<String>> {
         Ok(self
             .lock()?
@@ -5989,6 +6123,71 @@ fn get_node_by_id(connection: &Connection, id: &str) -> CanvasResult<Option<Node
         .optional()?)
 }
 
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+fn query_locate_exact(
+    connection: &Connection,
+    filter: &str,
+    value: &str,
+    canvas_id: Option<&str>,
+) -> CanvasResult<Option<(String, String)>> {
+    if let Some(cid) = canvas_id {
+        let sql = format!(
+            "SELECT id, canvas_id FROM nodes WHERE {filter} AND canvas_id = ?2 ORDER BY created_at DESC LIMIT 1"
+        );
+        Ok(connection
+            .query_row(&sql, params![value, cid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?)
+    } else {
+        let sql = format!(
+            "SELECT id, canvas_id FROM nodes WHERE {filter} ORDER BY created_at DESC LIMIT 1"
+        );
+        Ok(connection
+            .query_row(&sql, [value], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?)
+    }
+}
+
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+fn query_locate_like(
+    connection: &Connection,
+    pattern: &str,
+    canvas_id: Option<&str>,
+) -> CanvasResult<Vec<(String, String)>> {
+    if let Some(cid) = canvas_id {
+        let mut stmt = connection.prepare(
+            "SELECT id, canvas_id
+             FROM nodes
+             WHERE LOWER(id) LIKE ?1 ESCAPE '\\' AND canvas_id = ?2
+             ORDER BY created_at DESC
+             LIMIT 6",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, cid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    } else {
+        let mut stmt = connection.prepare(
+            "SELECT id, canvas_id
+             FROM nodes
+             WHERE LOWER(id) LIKE ?1 ESCAPE '\\'
+             ORDER BY created_at DESC
+             LIMIT 6",
+        )?;
+        let rows = stmt
+            .query_map([pattern], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
 fn get_node_by_request_id(
     connection: &Connection,
     request_id: &str,
@@ -8777,5 +8976,69 @@ mod tests {
             .unwrap();
         assert!(!retry.created);
         assert_eq!(retry.version.id, appended.version.id);
+    }
+
+    #[test]
+    fn resolve_node_for_locate_handles_exact_bare_partial_ambiguous_and_ancestors() {
+        let database = Database::in_memory().unwrap();
+        let parent = database.create_project("Parent").unwrap().canvas;
+        let folder = database
+            .create_empty_folder(CreateEmptyFolderInput {
+                canvas_id: parent.id.clone(),
+                x: 20.0,
+                y: 20.0,
+            })
+            .unwrap();
+        let child_id = folder.child.canvas.id.clone();
+        {
+            let conn = database.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            for (nid, title) in [("node:alpha-1111", "A"), ("node:alpha-2222", "B")] {
+                conn.execute(
+                    "INSERT INTO nodes (id, canvas_id, kind, title, content_json, source, request_id, x, y, width, height, status, created_at, updated_at)
+                     VALUES (?1, ?2, 'text', ?3, '{}', 'manual', NULL, 0, 0, 320, 240, 'ready', ?4, ?4)",
+                    params![nid, child_id, title, now],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            database.resolve_node_for_locate("alpha-1111", None).unwrap(),
+            NodeLocateResolution::Found {
+                node_id: "node:alpha-1111".to_owned(),
+                canvas_id: child_id.clone(),
+            }
+        );
+        assert_eq!(
+            database
+                .resolve_node_for_locate(" `NODE:ALPHA-2222` ", Some(&child_id))
+                .unwrap(),
+            NodeLocateResolution::Found {
+                node_id: "node:alpha-2222".to_owned(),
+                canvas_id: child_id.clone(),
+            }
+        );
+        assert_eq!(
+            database.resolve_node_for_locate("1111", None).unwrap(),
+            NodeLocateResolution::Found {
+                node_id: "node:alpha-1111".to_owned(),
+                canvas_id: child_id.clone(),
+            }
+        );
+        match database.resolve_node_for_locate("alpha-", None).unwrap() {
+            NodeLocateResolution::Ambiguous(ids) => {
+                assert_eq!(ids.len(), 2);
+                assert!(ids.contains(&"node:alpha-1111".to_owned()));
+                assert!(ids.contains(&"node:alpha-2222".to_owned()));
+            }
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+        assert_eq!(
+            database.resolve_node_for_locate("n/a", None).unwrap(),
+            NodeLocateResolution::NotFound
+        );
+        let ancestors = database.canvas_ancestors(&child_id).unwrap();
+        assert_eq!(ancestors.len(), 1);
+        assert_eq!(ancestors[0].id, parent.id);
     }
 }
