@@ -133,14 +133,30 @@ test("the video model settings save keeps the module's other settings (the sampl
   assert.match(save, /defaults: \{\s*\.\.\.module\.defaults,/);
 });
 
-test("nodes, regeneration presets and the submissions carry no sampler", async () => {
-  for (const path of ["src/CanvasNode.tsx", "src/video/VideoRegenerationDialogs.tsx", "src/video/videoRegenerationPresets.ts", "src/settings/VideoModelSettingsPanel.tsx"]) {
-    const source = await read(path);
-    assert.doesNotMatch(source, /samplerName|采样器/, path);
-  }
-  for (const at of [...app.matchAll(/invoke<ComfySubmitResult>\("submit_comfyui_workflow", \{/g)].map((m) => m.index)) {
-    assert.doesNotMatch(app.slice(at, app.indexOf("});", at)), /sampler/i);
-  }
+test("local and colab nodes, regeneration presets and submissions carry KSampler + BasicScheduler and hide 2-pass UI", async () => {
+  const canvasSource = await read("src/CanvasNode.tsx");
+  const dialogSource = await read("src/video/VideoRegenerationDialogs.tsx");
+  const presetSource = await read("src/video/videoRegenerationPresets.ts");
+  const modelSettingsSource = await read("src/settings/VideoModelSettingsPanel.tsx");
+
+  assert.match(canvasSource, /<VideoSamplerSchedulerRow\b/);
+  assert.match(canvasSource, /generationSamplerName/);
+  assert.match(canvasSource, /generationScheduler/);
+  assert.match(dialogSource, /<VideoRegenerationSamplingFields\b/);
+  assert.match(presetSource, /generationSamplerName/);
+  assert.match(presetSource, /generationScheduler/);
+
+  // Local 2-pass UI inputs are hidden across card, defaults, regeneration dialog, and settings.
+  assert.doesNotMatch(canvasSource, /aria-label="2采尺寸和 LoRA"/);
+  assert.doesNotMatch(canvasSource, /aria-label="默认2采大小分辨率"/);
+  assert.doesNotMatch(dialogSource, /aria-label="2采参数"/);
+  assert.match(modelSettingsSource, /!field\.key\.startsWith\("secondary"\)/);
+
+  const submits = [...app.matchAll(/invoke<ComfySubmitResult>\("submit_comfyui_workflow", \{/g)].map((m) => m.index);
+  assert.ok(submits.length >= 1);
+  assert.match(app.slice(submits[0], app.indexOf("});", submits[0])), /samplerName:\s*snapshot\.samplerName/);
+  assert.match(app.slice(submits[0], app.indexOf("});", submits[0])), /scheduler:\s*snapshot\.scheduler/);
+  assert.match(app.slice(submits[0], app.indexOf("});", submits[0])), /colabSubmitInputExtras/);
 });
 
 test("the new setting code names no scheme, adapter, node or ComfyUI class", async () => {

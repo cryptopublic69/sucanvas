@@ -132,6 +132,7 @@ commands! {
     UpdateWorkflowModuleDefaults => "update_workflow_module_defaults",
     CheckWorkflowPackage => "check_workflow_package",
     GetWorkflowSamplerChoices => "get_workflow_sampler_choices",
+    GetComfyuiH3SamplingOptions => "get_comfyui_h3_sampling_options",
 }
 
 impl Command {
@@ -352,6 +353,7 @@ pub fn permissions(
         | GetComfyuiH3Loras
         | GetComfyuiKrea2Loras
         | GetComfyuiH3DiffusionModels
+        | GetComfyuiH3SamplingOptions
         | SubmitComfyuiImageWorkflow
         | SubmitComfyuiImageUpscale
         | SubmitComfyuiWorkflow
@@ -1180,6 +1182,10 @@ pub async fn dispatch(
             .await?,
         )
         .map_err(|e| e.to_string()),
+        Command::GetComfyuiH3SamplingOptions => serde_json::to_value(
+            commands::get_comfyui_h3_sampling_options(argument(args, "serverUrl")?).await?,
+        )
+        .map_err(|e| e.to_string()),
         Command::CheckWorkflowPackage => serde_json::to_value(
             workflow_submit::check_workflow_package(
                 argument(args, "serverUrl")?,
@@ -1301,6 +1307,7 @@ mod tests {
             "get_comfyui_h3_loras",
             "get_comfyui_krea2_loras",
             "get_comfyui_h3_diffusion_models",
+            "get_comfyui_h3_sampling_options",
             "submit_comfyui_image_workflow",
             "submit_comfyui_image_upscale",
             "submit_comfyui_workflow",

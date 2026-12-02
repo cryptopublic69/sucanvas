@@ -18,7 +18,8 @@ use crate::{
         web::{inspect_colab_profile, materialize_ss_outputs},
         workflow::{
             colab_profile_for_model, colab_profile_spec, normalize_colab_sampler,
-            COLAB_ALLOWED_LORAS, COLAB_DEFAULT_SAMPLER, COLAB_WORKFLOW_LABEL,
+            normalize_colab_scheduler, COLAB_ALLOWED_LORAS, COLAB_DEFAULT_SAMPLER,
+            COLAB_DEFAULT_SCHEDULER, COLAB_WORKFLOW_LABEL,
         },
     },
     commands,
@@ -35,8 +36,10 @@ use crate::{
         PROVIDER_OUTPUTS_DIR,
     },
     models::{
-        ComfyOutputFile, ComfySubmitInput, CreateEdgeInput, CreateNodeInput, H3StyleLora,
-        NodeRecord, UpdateNodeInput, WorkspaceSnapshot,
+        normalize_h3_sampler, normalize_h3_scheduler, ComfyOutputFile, ComfySubmitInput,
+        CreateEdgeInput, CreateNodeInput, H3StyleLora, NodeRecord, UpdateNodeInput,
+        WorkspaceSnapshot, H3_DEFAULT_SAMPLER, H3_DEFAULT_SCHEDULER, H3_FALLBACK_SAMPLERS,
+        H3_FALLBACK_SCHEDULERS,
     },
     platform::{Channel, State as PlatformState},
     workflow_modules::WorkflowModuleRecord,
@@ -492,7 +495,13 @@ struct StoredPresetSettings {
     #[serde(default)]
     style_loras: Vec<H3StyleLora>,
     #[serde(default)]
+    sampler_name: Option<String>,
+    #[serde(default)]
+    scheduler: Option<String>,
+    #[serde(default)]
     colab_sampler: Option<String>,
+    #[serde(default)]
+    colab_scheduler: Option<String>,
 }
 
 fn default_primary_res() -> f64 {
@@ -599,7 +608,10 @@ fn colab_seeded_collection(profile: &str) -> StoredPresetCollection {
                     apply_to_secondary: false,
                     apply_to_second_pass: Some(false),
                 }],
+                sampler_name: None,
+                scheduler: None,
                 colab_sampler: Some(COLAB_DEFAULT_SAMPLER.to_owned()),
+                colab_scheduler: Some(COLAB_DEFAULT_SCHEDULER.to_owned()),
             },
         }],
         default_preset_id: seeded_id,
@@ -649,7 +661,10 @@ fn preset_summary_json(preset: &StoredPresetEntry, default_id: &str) -> Value {
             "loraStrength": preset.settings.lora_strength,
             "loraBypassed": preset.settings.lora_bypassed.unwrap_or(false),
             "styleLoraCount": preset.settings.style_loras.len(),
+            "samplerName": preset.settings.sampler_name,
+            "scheduler": preset.settings.scheduler,
             "colabSampler": preset.settings.colab_sampler,
+            "colabScheduler": preset.settings.colab_scheduler,
         }
     })
 }
@@ -722,10 +737,25 @@ fn preset_matches_submit(
             .unwrap_or_else(|_| COLAB_DEFAULT_SAMPLER.to_owned());
         let submit_sampler = normalize_colab_sampler(submit_input.colab_sampler.as_deref())
             .unwrap_or_else(|_| COLAB_DEFAULT_SAMPLER.to_owned());
-        if preset_sampler != submit_sampler {
+        let preset_scheduler = normalize_colab_scheduler(settings.colab_scheduler.as_deref())
+            .unwrap_or_else(|_| COLAB_DEFAULT_SCHEDULER.to_owned());
+        let submit_scheduler = normalize_colab_scheduler(submit_input.colab_scheduler.as_deref())
+            .unwrap_or_else(|_| COLAB_DEFAULT_SCHEDULER.to_owned());
+        if preset_sampler != submit_sampler || preset_scheduler != submit_scheduler {
             return false;
         }
     } else {
+        let preset_sampler = normalize_h3_sampler(settings.sampler_name.as_deref())
+            .unwrap_or_else(|_| H3_DEFAULT_SAMPLER.to_owned());
+        let submit_sampler = normalize_h3_sampler(submit_input.sampler_name.as_deref())
+            .unwrap_or_else(|_| H3_DEFAULT_SAMPLER.to_owned());
+        let preset_scheduler = normalize_h3_scheduler(settings.scheduler.as_deref())
+            .unwrap_or_else(|_| H3_DEFAULT_SCHEDULER.to_owned());
+        let submit_scheduler = normalize_h3_scheduler(submit_input.scheduler.as_deref())
+            .unwrap_or_else(|_| H3_DEFAULT_SCHEDULER.to_owned());
+        if preset_sampler != submit_sampler || preset_scheduler != submit_scheduler {
+            return false;
+        }
         if !f64_approx_eq(
             settings.primary_upscale_factor,
             submit_input.primary_upscale_factor,
@@ -960,8 +990,34 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             })
         })
         .collect::<Vec<_>>();
-    let colab_status = inspect_colab_profile(&state, false).await;
-    let external_providers = probe_all_providers(&state.executable_root, &state.core.data_dir).await;
+    let local_comfy_url = state.config.comfy_url.trim().to_owned();
+    let (colab_status, local_sampling_res, external_providers) = tokio::join!(
+        inspect_colab_profile(&state, true),
+        async {
+            if local_comfy_url.is_empty() {
+                None
+            } else {
+                commands::get_comfyui_h3_sampling_options(local_comfy_url)
+                    .await
+                    .ok()
+            }
+        },
+        probe_all_providers(&state.executable_root, &state.core.data_dir),
+    );
+    let fallback_samplers: Vec<String> = H3_FALLBACK_SAMPLERS.iter().map(|s| (*s).to_owned()).collect();
+    let fallback_schedulers: Vec<String> = H3_FALLBACK_SCHEDULERS.iter().map(|s| (*s).to_owned()).collect();
+    let local_samplers = local_sampling_res
+        .as_ref()
+        .map(|o| &o.sampler_options)
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback_samplers.clone());
+    let local_schedulers = local_sampling_res
+        .as_ref()
+        .map(|o| &o.scheduler_options)
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback_schedulers.clone());
     let mut channels = Map::new();
     channels.insert(
         "local".to_owned(),
@@ -969,6 +1025,10 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "configured": !state.config.comfy_url.trim().is_empty(),
             "inputDirectoryConfigured": !state.config.comfy_input_directory.trim().is_empty(),
             "outputDirectoryConfigured": !state.config.comfy_output_directory.trim().is_empty(),
+            "defaultSampler": H3_DEFAULT_SAMPLER,
+            "defaultScheduler": H3_DEFAULT_SCHEDULER,
+            "samplerOptions": local_samplers,
+            "schedulerOptions": local_schedulers,
         }),
     );
     channels.insert(
@@ -982,7 +1042,10 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "workflowLabel": COLAB_WORKFLOW_LABEL,
             "diffusionModelName": colab_status.diffusion_model_name,
             "allowedLoras": colab_status.allowed_loras,
+            "defaultSampler": COLAB_DEFAULT_SAMPLER,
+            "defaultScheduler": COLAB_DEFAULT_SCHEDULER,
             "samplerOptions": colab_status.sampler_options,
+            "schedulerOptions": colab_status.scheduler_options,
             "error": colab_status.error,
         }),
     );
@@ -1616,6 +1679,44 @@ fn summarize_node_with_options(
             .get("generationDuration")
             .cloned()
             .unwrap_or(Value::Null);
+        if generator_external_spec(&node.content).is_none() {
+            let is_colab = content
+                .get("generationChannel")
+                .and_then(Value::as_str)
+                .is_some_and(|ch| ch.trim().eq_ignore_ascii_case("colab"));
+            let sampler_val = if is_colab {
+                content
+                    .get("generationColabSampler")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(COLAB_DEFAULT_SAMPLER)
+            } else {
+                content
+                    .get("generationSamplerName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(H3_DEFAULT_SAMPLER)
+            };
+            let scheduler_val = if is_colab {
+                content
+                    .get("generationColabScheduler")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(COLAB_DEFAULT_SCHEDULER)
+            } else {
+                content
+                    .get("generationScheduler")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(H3_DEFAULT_SCHEDULER)
+            };
+            summary["samplerName"] = json!(sampler_val);
+            summary["scheduler"] = json!(scheduler_val);
+        }
     } else {
         summary["originalName"] = content
             .get("originalName")
@@ -3144,6 +3245,10 @@ struct PatchNodeInput {
     seed_mode: Option<String>,
     #[serde(default)]
     seed: Option<String>,
+    #[serde(default, alias = "sampler", alias = "colabSampler")]
+    sampler_name: Option<String>,
+    #[serde(default, alias = "colabScheduler")]
+    scheduler: Option<String>,
 }
 
 fn generator_external_spec(content: &Value) -> Option<ExternalVideoModelSpec> {
@@ -3283,8 +3388,11 @@ async fn patch_canvas_node(
     let has_prompt_version_fields = input.active_prompt_version.is_some()
         || input.best_prompt_version.is_some()
         || input.clear_best_prompt_version == Some(true);
-    let has_generator_only_fields =
-        input.aspect_ratio.is_some() || input.seed_mode.is_some() || input.seed.is_some();
+    let has_h3_sampling_fields = input.sampler_name.is_some() || input.scheduler.is_some();
+    let has_generator_only_fields = input.aspect_ratio.is_some()
+        || input.seed_mode.is_some()
+        || input.seed.is_some()
+        || has_h3_sampling_fields;
 
     if has_prompt_version_fields && existing_node.kind != "text" {
         return api_error(
@@ -3299,9 +3407,15 @@ async fn patch_canvas_node(
         return api_error(
             StatusCode::BAD_REQUEST,
             format!(
-                "aspectRatio / seedMode / seed 仅支持 video-generation 节点，当前节点类型为：{}",
+                "aspectRatio / seedMode / seed / samplerName / scheduler 仅支持 video-generation 节点，当前节点类型为：{}",
                 existing_node.kind
             ),
+        );
+    }
+    if has_h3_sampling_fields && generator_external_spec(&existing_node.content).is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "samplerName / scheduler 仅支持本地或 Colab H3 的 video-generation 节点",
         );
     }
     if input.duration_seconds.is_some()
@@ -3446,6 +3560,40 @@ async fn patch_canvas_node(
         }
         if let Some(ref raw_seed) = input.seed {
             content_map.insert("generationSeed".to_owned(), json!(raw_seed.trim()));
+        }
+        let is_colab = content_map
+            .get("generationChannel")
+            .and_then(Value::as_str)
+            .is_some_and(|ch| ch.trim().eq_ignore_ascii_case("colab"));
+        if let Some(ref raw_sampler) = input.sampler_name {
+            if raw_sampler.trim().is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "samplerName 不能为空");
+            }
+            let normalized = match normalize_h3_sampler(Some(raw_sampler)) {
+                Ok(val) => val,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+            };
+            let key = if is_colab {
+                "generationColabSampler"
+            } else {
+                "generationSamplerName"
+            };
+            content_map.insert(key.to_owned(), json!(normalized));
+        }
+        if let Some(ref raw_scheduler) = input.scheduler {
+            if raw_scheduler.trim().is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "scheduler 不能为空");
+            }
+            let normalized = match normalize_h3_scheduler(Some(raw_scheduler)) {
+                Ok(val) => val,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+            };
+            let key = if is_colab {
+                "generationColabScheduler"
+            } else {
+                "generationScheduler"
+            };
+            content_map.insert(key.to_owned(), json!(normalized));
         }
         content_patch = Some(Value::Object(content_map));
     }
@@ -3774,8 +3922,14 @@ struct SubmitJobInput {
     strict_prompt_tags: Option<bool>,
     #[serde(default)]
     secondary_sampling_enabled: Option<bool>,
+    #[serde(default, alias = "sampler")]
+    sampler_name: Option<String>,
+    #[serde(default)]
+    scheduler: Option<String>,
     #[serde(default)]
     colab_sampler: Option<String>,
+    #[serde(default)]
+    colab_scheduler: Option<String>,
     #[serde(default)]
     model_id: Option<String>,
     #[serde(default)]
@@ -4393,6 +4547,26 @@ fn build_video_generation_snapshot(
     map.insert("channel".into(), json!(channel));
     if channel == "colab" {
         map.insert("colabSampler".into(), json!(submit_input.colab_sampler));
+        map.insert("colabScheduler".into(), json!(submit_input.colab_scheduler));
+    } else if external_cfg.is_none() {
+        map.insert(
+            "samplerName".into(),
+            json!(
+                submit_input
+                    .sampler_name
+                    .clone()
+                    .unwrap_or_else(|| H3_DEFAULT_SAMPLER.to_owned())
+            ),
+        );
+        map.insert(
+            "scheduler".into(),
+            json!(
+                submit_input
+                    .scheduler
+                    .clone()
+                    .unwrap_or_else(|| H3_DEFAULT_SCHEDULER.to_owned())
+            ),
+        );
     }
     if let Some(cfg) = external_cfg {
         apply_external_fields_to_map(&mut map, cfg);
@@ -4569,6 +4743,22 @@ fn apply_preset_to_submit(
                 submit_input.colab_sampler = Some(normalized);
             }
         }
+        if let Some(scheduler) = preset.colab_scheduler.as_deref() {
+            if let Ok(normalized) = normalize_colab_scheduler(Some(scheduler)) {
+                submit_input.colab_scheduler = Some(normalized);
+            }
+        }
+    } else {
+        if let Some(sampler) = preset.sampler_name.as_deref() {
+            if let Ok(normalized) = normalize_h3_sampler(Some(sampler)) {
+                submit_input.sampler_name = Some(normalized);
+            }
+        }
+        if let Some(scheduler) = preset.scheduler.as_deref() {
+            if let Ok(normalized) = normalize_h3_scheduler(Some(scheduler)) {
+                submit_input.scheduler = Some(normalized);
+            }
+        }
     }
 }
 
@@ -4689,6 +4879,22 @@ fn apply_node_content_to_submit(
                 submit_input.colab_sampler = Some(normalized);
             }
         }
+        if let Some(scheduler) = get_str("generationColabScheduler") {
+            if let Ok(normalized) = normalize_colab_scheduler(Some(&scheduler)) {
+                submit_input.colab_scheduler = Some(normalized);
+            }
+        }
+    } else {
+        if let Some(sampler) = get_str("generationSamplerName") {
+            if let Ok(normalized) = normalize_h3_sampler(Some(&sampler)) {
+                submit_input.sampler_name = Some(normalized);
+            }
+        }
+        if let Some(scheduler) = get_str("generationScheduler") {
+            if let Ok(normalized) = normalize_h3_scheduler(Some(&scheduler)) {
+                submit_input.scheduler = Some(normalized);
+            }
+        }
     }
 }
 
@@ -4740,6 +4946,9 @@ fn default_submit_input(server_url: &str, client_id: &str) -> ComfySubmitInput {
         colab_mode: false,
         colab_profile: String::new(),
         colab_sampler: None,
+        colab_scheduler: None,
+        sampler_name: None,
+        scheduler: None,
         ss_password: String::new(),
         ss_compress: None,
     }
@@ -4830,6 +5039,15 @@ fn apply_effective_config_to_generator_map(
                     .unwrap_or_else(|| COLAB_DEFAULT_SAMPLER.to_owned())
             ),
         );
+        map.insert(
+            "generationColabScheduler".into(),
+            json!(
+                submit_input
+                    .colab_scheduler
+                    .clone()
+                    .unwrap_or_else(|| COLAB_DEFAULT_SCHEDULER.to_owned())
+            ),
+        );
         if is_new_node {
             map.insert(
                 "generationDiffusionModelOverride".into(),
@@ -4917,6 +5135,24 @@ fn apply_effective_config_to_generator_map(
             "generationSecondaryLoraBypassed".into(),
             json!(submit_input.secondary_lora_bypassed.unwrap_or(true)),
         );
+        map.insert(
+            "generationSamplerName".into(),
+            json!(
+                submit_input
+                    .sampler_name
+                    .clone()
+                    .unwrap_or_else(|| H3_DEFAULT_SAMPLER.to_owned())
+            ),
+        );
+        map.insert(
+            "generationScheduler".into(),
+            json!(
+                submit_input
+                    .scheduler
+                    .clone()
+                    .unwrap_or_else(|| H3_DEFAULT_SCHEDULER.to_owned())
+            ),
+        );
         if is_new_node {
             map.insert(
                 "generationColabSampler".into(),
@@ -4925,6 +5161,15 @@ fn apply_effective_config_to_generator_map(
                         .colab_sampler
                         .clone()
                         .unwrap_or_else(|| COLAB_DEFAULT_SAMPLER.to_owned())
+                ),
+            );
+            map.insert(
+                "generationColabScheduler".into(),
+                json!(
+                    submit_input
+                        .colab_scheduler
+                        .clone()
+                        .unwrap_or_else(|| COLAB_DEFAULT_SCHEDULER.to_owned())
                 ),
             );
         }
@@ -5946,13 +6191,63 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 if !dm.is_empty() {
                     submit_input.diffusion_model_name = dm.to_owned();
                 }
+                if submit_input.sampler_name.is_none() {
+                    if let Some(default_sampler) = module
+                        .manifest
+                        .defaults
+                        .sampler_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        submit_input.sampler_name = Some(default_sampler.to_owned());
+                    }
+                }
+            }
+            if let Some(raw_sampler) = input.sampler_name.as_deref() {
+                if raw_sampler.trim().is_empty() {
+                    return api_error(StatusCode::BAD_REQUEST, "samplerName 不能为空");
+                }
+                match normalize_h3_sampler(Some(raw_sampler)) {
+                    Ok(normalized) => submit_input.sampler_name = Some(normalized),
+                    Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+                }
+            }
+            if let Some(raw_scheduler) = input.scheduler.as_deref() {
+                if raw_scheduler.trim().is_empty() {
+                    return api_error(StatusCode::BAD_REQUEST, "scheduler 不能为空");
+                }
+                match normalize_h3_scheduler(Some(raw_scheduler)) {
+                    Ok(normalized) => submit_input.scheduler = Some(normalized),
+                    Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+                }
             }
             module.manifest.revision.clone()
         } else {
             submit_input.workflow_module_id = None;
-            if let Some(sampler) = input.colab_sampler.as_deref() {
+            if let Some(sampler) = input
+                .colab_sampler
+                .as_deref()
+                .or(input.sampler_name.as_deref())
+            {
+                if sampler.trim().is_empty() {
+                    return api_error(StatusCode::BAD_REQUEST, "colabSampler 不能为空");
+                }
                 match normalize_colab_sampler(Some(sampler)) {
                     Ok(normalized) => submit_input.colab_sampler = Some(normalized),
+                    Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+                }
+            }
+            if let Some(scheduler) = input
+                .colab_scheduler
+                .as_deref()
+                .or(input.scheduler.as_deref())
+            {
+                if scheduler.trim().is_empty() {
+                    return api_error(StatusCode::BAD_REQUEST, "colabScheduler 不能为空");
+                }
+                match normalize_colab_scheduler(Some(scheduler)) {
+                    Ok(normalized) => submit_input.colab_scheduler = Some(normalized),
                     Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
                 }
             }
@@ -10524,6 +10819,182 @@ mod tests {
         )
         .await;
         assert_eq!(sub_standalone_status, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn agent_api_exposes_and_applies_h3_sampler_and_scheduler() {
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42sampling-payload".to_vec();
+        let (comfy_url, _calls, submitted_prompts, _cancelled, _hold_history) =
+            spawn_mock_comfy_with_prompts(fake_mp4.clone()).await;
+        let (root, state, app) = setup_test_env(&comfy_url);
+
+        // 1) capabilities exposes complete fallback lists for local & colab channels.
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        let local_samplers = cap["channels"]["local"]["samplerOptions"].as_array().unwrap();
+        let local_schedulers = cap["channels"]["local"]["schedulerOptions"].as_array().unwrap();
+        assert!(local_samplers.iter().any(|v| v == "euler"));
+        assert!(local_samplers.iter().any(|v| v == "res_2s"));
+        assert!(local_schedulers.iter().any(|v| v == "beta"));
+        assert!(local_schedulers
+            .iter()
+            .any(|v| v == "FlowMatchEulerDiscreteScheduler"));
+        assert!(cap["channels"]["colab"]["schedulerOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "beta"));
+
+        // 2) Create canvas + video-generation node, test PATCH samplerName/scheduler.
+        let canvas = state.core.database.create_project("Sampling Test").unwrap().canvas;
+        let gen_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas.id.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "Video Gen".to_owned(),
+                content: json!({
+                    "generationChannel": "local",
+                    "generationMode": "reference-to-video",
+                    "generationDuration": 6,
+                    "generationAspectRatio": "16:9",
+                    "seedMode": "random",
+                    "generationSeed": ""
+                }),
+                source: Some("user".to_owned()),
+                request_id: None,
+                x: Some(200.0),
+                y: Some(100.0),
+                width: Some(240.0),
+                height: Some(240.0),
+            })
+            .unwrap()
+            .node;
+
+        let (patch_status, patched) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "samplerName": "res_2s",
+                                "scheduler": "karras"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(patch_status, StatusCode::OK, "body={patched}");
+        assert_eq!(patched["summary"]["samplerName"], "res_2s");
+        assert_eq!(patched["summary"]["scheduler"], "karras");
+        assert_eq!(patched["node"]["content"]["generationSamplerName"], "res_2s");
+        assert_eq!(patched["node"]["content"]["generationScheduler"], "karras");
+
+        let (bad_sampler_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "samplerName": "  " }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_sampler_status, StatusCode::BAD_REQUEST);
+
+        // 3) Legacy preset matching defaults omitted fields to euler + beta and distinguishes custom.
+        let mut legacy_submit = default_submit_input(&comfy_url, "c1");
+        legacy_submit.diffusion_model_name = r"MinimaxH3\test.safetensors".to_owned();
+        legacy_submit.primary_resolution_megapixels = 0.4;
+        legacy_submit.primary_video_steps = 5;
+        legacy_submit.primary_audio_steps = 5;
+        let legacy_collection = load_local_presets(&read_web_settings(&state));
+        assert!(preset_matches_submit(
+            &legacy_collection.presets[0],
+            &legacy_submit,
+            "local"
+        ));
+        legacy_submit.scheduler = Some("karras".to_owned());
+        assert!(!preset_matches_submit(
+            &legacy_collection.presets[0],
+            &legacy_submit,
+            "local"
+        ));
+
+        // 4) Submit job with explicit samplerName & scheduler -> forwarded to ComfyUI workflow.
+        let (sub_status, sub_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "req-sampling-1",
+                                "canvasId": canvas.id,
+                                "prompt": "Sampling prompt test",
+                                "preset": "测试快速预设",
+                                "samplerName": "dpmpp_2m",
+                                "scheduler": "FlowMatchEulerDiscreteScheduler"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sub_status, StatusCode::ACCEPTED, "body={sub_body}");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while submitted_prompts.lock().unwrap().is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let posted = submitted_prompts
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("expected submitted ComfyUI workflow");
+        assert_eq!(posted["prompt"]["123"]["inputs"]["sampler_name"], "dpmpp_2m");
+        assert_eq!(
+            posted["prompt"]["124"]["inputs"]["scheduler"],
+            "FlowMatchEulerDiscreteScheduler"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

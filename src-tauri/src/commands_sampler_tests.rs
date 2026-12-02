@@ -219,15 +219,16 @@ fn base_case(short: &str) -> Value {
         .clone()
 }
 
-/// The golden base request of this module, submitted for real; Ok(prompt) is what ComfyUI got.
-async fn submit(
+async fn submit_with_options(
     server: &str,
     prompts: &Arc<Mutex<Vec<Value>>>,
     short: &str,
     declare: Option<&[&str]>,
-    sampler: Option<&str>,
+    manifest_sampler: Option<&str>,
+    input_sampler: Option<&str>,
+    input_scheduler: Option<&str>,
 ) -> Result<Value, String> {
-    let (root, id) = store(short, declare, sampler);
+    let (root, id) = store(short, declare, manifest_sampler);
     let media = temp_dir("v1-media");
     let case = base_case(short);
     let mut request = case["request"].clone();
@@ -248,6 +249,12 @@ async fn submit(
     request["serverUrl"] = json!(server);
     request["workflowModuleId"] = json!(id);
     request["inputRootPath"] = json!(media.join("comfy-input"));
+    if let Some(sampler_name) = input_sampler {
+        request["samplerName"] = json!(sampler_name);
+    }
+    if let Some(scheduler) = input_scheduler {
+        request["scheduler"] = json!(scheduler);
+    }
     let input: ComfySubmitInput = serde_json::from_value(request).unwrap();
     let task = Arc::new(RunningComfyTask {
         cancelled: AtomicBool::new(false),
@@ -268,6 +275,17 @@ async fn submit(
         (Err(error), None) => Err(error),
         (result, posted) => panic!("{short}: unexpected {result:?} / posted {posted:?}"),
     }
+}
+
+/// The golden base request of this module, submitted for real; Ok(prompt) is what ComfyUI got.
+async fn submit(
+    server: &str,
+    prompts: &Arc<Mutex<Vec<Value>>>,
+    short: &str,
+    declare: Option<&[&str]>,
+    sampler: Option<&str>,
+) -> Result<Value, String> {
+    submit_with_options(server, prompts, short, declare, sampler, None, None).await
 }
 
 fn sampler_names(prompt: &Value, ids: &[&str]) -> Vec<Value> {
@@ -331,6 +349,62 @@ async fn v1_submission_refuses_a_wrong_declaration_or_an_empty_sampler_before_su
         assert!(error.contains(expected), "{declare:?} {sampler:?}: {error}");
     }
     assert!(prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn v1_submission_applies_per_node_sampler_and_scheduler_without_touching_secondary_pass() {
+    let (server, prompts) = comfy_stand_in().await;
+    for short in H3_MODULES {
+        let ids = declared(short);
+        let original = submit_with_options(&server, &prompts, short, Some(&ids), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(original["124"]["inputs"]["scheduler"], json!("beta"));
+
+        let patched = submit_with_options(
+            &server,
+            &prompts,
+            short,
+            Some(&ids),
+            Some("lcm"),
+            Some("dpmpp_2m"),
+            Some("karras"),
+        )
+        .await
+        .unwrap();
+        let mut expected = original.clone();
+        for id in &ids {
+            expected[*id]["inputs"]["sampler_name"] = json!("dpmpp_2m");
+        }
+        expected["124"]["inputs"]["scheduler"] = json!("karras");
+        assert_eq!(patched, expected, "{short}: node sampler & scheduler patch");
+    }
+
+    let empty_sampler_err = submit_with_options(
+        &server,
+        &prompts,
+        "3e0ce25b",
+        Some(&["123"]),
+        None,
+        Some("   "),
+        None,
+    )
+    .await
+    .expect_err("blank per-node sampler must fail");
+    assert!(empty_sampler_err.contains("K采样器"), "{empty_sampler_err}");
+
+    let empty_scheduler_err = submit_with_options(
+        &server,
+        &prompts,
+        "3e0ce25b",
+        Some(&["123"]),
+        None,
+        None,
+        Some("   "),
+    )
+    .await
+    .expect_err("blank per-node scheduler must fail");
+    assert!(empty_scheduler_err.contains("基本调度器"), "{empty_scheduler_err}");
 }
 
 #[test]

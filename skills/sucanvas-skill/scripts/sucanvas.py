@@ -745,10 +745,21 @@ def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[
         payload["seedMode"] = args.seed_mode
     if args.seed is not None:
         payload["seed"] = args.seed.strip()
+    if getattr(args, "sampler", None) is not None:
+        trimmed = args.sampler.strip()
+        if not trimmed:
+            raise CliError("--sampler cannot be empty.")
+        payload["samplerName"] = trimmed
+    if getattr(args, "scheduler", None) is not None:
+        trimmed = args.scheduler.strip()
+        if not trimmed:
+            raise CliError("--scheduler cannot be empty.")
+        payload["scheduler"] = trimmed
     if not payload or set(payload.keys()) == {"syncDownstreamDuration"}:
         raise CliError(
             "Specify at least one field to update: --title, --x, --y, --active-version, "
-            "--best-version, --clear-best-version, --duration, --aspect-ratio, --seed-mode, or --seed."
+            "--best-version, --clear-best-version, --duration, --aspect-ratio, "
+            "--seed-mode, --seed, --sampler, or --scheduler."
         )
     canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
     cid = urllib.parse.quote(canvas_id, safe="")
@@ -1017,8 +1028,24 @@ def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, 
         payload["seed"] = args.seed
     if args.ref_image_size:
         payload["refImageSize"] = args.ref_image_size
-    if args.colab_sampler:
+    if getattr(args, "sampler", None) is not None:
+        trimmed = args.sampler.strip()
+        if not trimmed:
+            raise CliError("--sampler cannot be empty.")
+        if args.channel == "colab":
+            payload["colabSampler"] = trimmed
+        else:
+            payload["samplerName"] = trimmed
+    elif args.colab_sampler:
         payload["colabSampler"] = args.colab_sampler
+    if getattr(args, "scheduler", None) is not None:
+        trimmed = args.scheduler.strip()
+        if not trimmed:
+            raise CliError("--scheduler cannot be empty.")
+        if args.channel == "colab":
+            payload["colabScheduler"] = trimmed
+        else:
+            payload["scheduler"] = trimmed
     if args.secondary_sampling:
         payload["secondarySamplingEnabled"] = True
     if args.model:
@@ -1357,6 +1384,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="For video-generation nodes: seed mode",
     )
     p_upd_node.add_argument("--seed", help="For video-generation nodes: fixed seed value")
+    p_upd_node.add_argument("--sampler", help="For local/Colab H3 video-generation nodes: KSamplerSelect choice")
+    p_upd_node.add_argument("--scheduler", help="For local/Colab H3 video-generation nodes: BasicScheduler choice")
     p_upd_node.set_defaults(func=cmd_update_node)
 
     p_connect = sub.add_parser("connect", help="Create an edge between two nodes in a canvas", parents=[common])
@@ -1451,7 +1480,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit.add_argument("--seed-mode", choices=["random", "fixed"], help="Seed mode")
     p_submit.add_argument("--seed", help="Fixed seed value")
     p_submit.add_argument("--ref-image-size", choices=["match", "max"], help="Reference image sizing mode")
-    p_submit.add_argument("--colab-sampler", help="Colab sampler override")
+    p_submit.add_argument("--sampler", help="H3 KSamplerSelect sampler override for local or colab")
+    p_submit.add_argument("--scheduler", help="H3 BasicScheduler scheduler override for local or colab")
+    p_submit.add_argument("--colab-sampler", help="Colab sampler override (legacy alias for --sampler on colab)")
     p_submit.add_argument("--secondary-sampling", action="store_true", help="Enable 2-pass sampling (local only)")
     p_submit.add_argument(
         "--image",

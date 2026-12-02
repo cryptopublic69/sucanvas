@@ -3,10 +3,17 @@ import type { H3StyleLora } from "../styleLoras";
 import {
   COLAB_WORKFLOW_DEFAULT_LABEL,
   COLAB_WORKFLOW_MODULE_ID,
+  H3_DEFAULT_SAMPLER,
+  H3_DEFAULT_SCHEDULER,
   colabPresetNodePatch,
   colabSamplerFromValue,
   colabSamplerSelectOptions,
+  colabSchedulerFromValue,
   colabWorkflowDefaultSettings,
+  h3SamplerFromValue,
+  h3SamplerSelectOptions,
+  h3SchedulerFromValue,
+  h3SchedulerSelectOptions,
 } from "./presets";
 import type { ColabNodeContext, ColabProfileId } from "./types";
 
@@ -100,17 +107,94 @@ export function ColabLockedModelField({ colab }: { colab?: ColabNodeContext }) {
   );
 }
 
+export function VideoSamplerSchedulerRow({
+  samplerValue,
+  schedulerValue,
+  samplerOptions,
+  schedulerOptions,
+  defaultSampler = H3_DEFAULT_SAMPLER,
+  defaultScheduler = H3_DEFAULT_SCHEDULER,
+  onSamplerChange,
+  onSchedulerChange,
+  Select,
+  ariaPrefix = "",
+  isColab = false,
+}: {
+  samplerValue: string;
+  schedulerValue: string;
+  samplerOptions?: readonly string[];
+  schedulerOptions?: readonly string[];
+  defaultSampler?: string;
+  defaultScheduler?: string;
+  onSamplerChange: (nextValue: string) => void;
+  onSchedulerChange: (nextValue: string) => void;
+  Select: ColabSelectComponent;
+  ariaPrefix?: string;
+  isColab?: boolean;
+}) {
+  const normalizedSampler = h3SamplerFromValue(samplerValue, defaultSampler);
+  const normalizedScheduler = h3SchedulerFromValue(schedulerValue, defaultScheduler);
+  return (
+    <div
+      className={`video-sampler-scheduler-row ${isColab ? "is-colab" : ""}`}
+      role="group"
+      aria-label={`${ariaPrefix}采样器与调度器`}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="video-sampler-scheduler-field">
+        <span>K采样器</span>
+        <Select
+          value={normalizedSampler}
+          options={h3SamplerSelectOptions(samplerOptions, normalizedSampler, defaultSampler)}
+          ariaLabel={`${ariaPrefix}K采样器`}
+          title={`KSamplerSelect：${normalizedSampler}`}
+          onChange={onSamplerChange}
+        />
+      </div>
+      <div className="video-sampler-scheduler-field">
+        <span>调度器</span>
+        <Select
+          value={normalizedScheduler}
+          options={h3SchedulerSelectOptions(schedulerOptions, normalizedScheduler, defaultScheduler)}
+          ariaLabel={`${ariaPrefix}基本调度器`}
+          title={`BasicScheduler：${normalizedScheduler}`}
+          onChange={onSchedulerChange}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function ColabSamplerRow({
   colab,
   value,
+  schedulerValue,
   onChange,
+  onSchedulerChange,
   Select,
 }: {
   colab?: ColabNodeContext;
   value: string;
+  schedulerValue?: string;
   onChange: (nextValue: string) => void;
+  onSchedulerChange?: (nextValue: string) => void;
   Select: ColabSelectComponent;
 }) {
+  if (onSchedulerChange) {
+    return (
+      <VideoSamplerSchedulerRow
+        samplerValue={colabSamplerFromValue(value)}
+        schedulerValue={colabSchedulerFromValue(schedulerValue)}
+        samplerOptions={colab?.samplerOptions}
+        schedulerOptions={colab?.schedulerOptions}
+        onSamplerChange={onChange}
+        onSchedulerChange={onSchedulerChange}
+        Select={Select}
+        ariaPrefix="Colab "
+        isColab
+      />
+    );
+  }
   const normalized = colabSamplerFromValue(value);
   return (
     <div
@@ -127,6 +211,57 @@ export function ColabSamplerRow({
         title="Colab 1采工作流采样器（默认 euler，可随 Colab 专属预设保存）"
         onChange={onChange}
       />
+    </div>
+  );
+}
+
+export function VideoRegenerationSamplingFields({
+  samplerValue,
+  schedulerValue,
+  samplerOptions,
+  schedulerOptions,
+  defaultSampler = H3_DEFAULT_SAMPLER,
+  defaultScheduler = H3_DEFAULT_SCHEDULER,
+  onSamplerChange,
+  onSchedulerChange,
+  Select,
+  ariaPrefix = "",
+}: {
+  samplerValue?: string;
+  schedulerValue?: string;
+  samplerOptions?: readonly string[];
+  schedulerOptions?: readonly string[];
+  defaultSampler?: string;
+  defaultScheduler?: string;
+  onSamplerChange: (nextValue: string) => void;
+  onSchedulerChange: (nextValue: string) => void;
+  Select: ColabSelectComponent;
+  ariaPrefix?: string;
+}) {
+  const normalizedSampler = h3SamplerFromValue(samplerValue, defaultSampler);
+  const normalizedScheduler = h3SchedulerFromValue(schedulerValue, defaultScheduler);
+  return (
+    <div className="video-regeneration-sampling-grid">
+      <label className="colab-regeneration-sampler-field">
+        K采样器
+        <Select
+          value={normalizedSampler}
+          options={h3SamplerSelectOptions(samplerOptions, normalizedSampler, defaultSampler)}
+          ariaLabel={`${ariaPrefix}预设 K采样器`}
+          title={`KSamplerSelect：${normalizedSampler}`}
+          onChange={onSamplerChange}
+        />
+      </label>
+      <label className="colab-regeneration-sampler-field">
+        基本调度器
+        <Select
+          value={normalizedScheduler}
+          options={h3SchedulerSelectOptions(schedulerOptions, normalizedScheduler, defaultScheduler)}
+          ariaLabel={`${ariaPrefix}预设基本调度器`}
+          title={`BasicScheduler：${normalizedScheduler}`}
+          onChange={onSchedulerChange}
+        />
+      </label>
     </div>
   );
 }
@@ -148,7 +283,7 @@ export function ColabRegenerationSamplerField({
   const normalized = colabSamplerFromValue(value);
   return (
     <label className="colab-regeneration-sampler-field">
-      采样器
+      K采样器
       <Select
         value={normalized}
         options={colabSamplerSelectOptions(colab?.samplerOptions, normalized)}
@@ -159,20 +294,59 @@ export function ColabRegenerationSamplerField({
   );
 }
 
+export function VideoSamplingSnapshotMeta({
+  snapshot,
+}: {
+  snapshot?: {
+    channel?: unknown;
+    workflowModuleId?: unknown;
+    externalProvider?: unknown;
+    videoUpscale?: unknown;
+    samplerName?: unknown;
+    scheduler?: unknown;
+    colabSampler?: unknown;
+    colabScheduler?: unknown;
+  } | null;
+}) {
+  if (!snapshot || snapshot.externalProvider || snapshot.videoUpscale) {
+    return null;
+  }
+  const isColab = snapshot.channel === "colab" || snapshot.workflowModuleId === COLAB_WORKFLOW_MODULE_ID;
+  const sampler = isColab
+    ? colabSamplerFromValue(snapshot.colabSampler ?? snapshot.samplerName)
+    : h3SamplerFromValue(snapshot.samplerName);
+  const scheduler = isColab
+    ? colabSchedulerFromValue(snapshot.colabScheduler ?? snapshot.scheduler)
+    : h3SchedulerFromValue(snapshot.scheduler);
+  return (
+    <>
+      <div>
+        <span>K采样器</span>
+        <strong title={sampler}>{sampler}</strong>
+      </div>
+      <div>
+        <span>基本调度器</span>
+        <strong title={scheduler}>{scheduler}</strong>
+      </div>
+    </>
+  );
+}
+
 export function ColabSnapshotMetaItem({
   snapshot,
 }: {
-  snapshot?: { channel?: unknown; workflowModuleId?: unknown; colabSampler?: unknown } | null;
+  snapshot?: {
+    channel?: unknown;
+    workflowModuleId?: unknown;
+    externalProvider?: unknown;
+    videoUpscale?: unknown;
+    samplerName?: unknown;
+    scheduler?: unknown;
+    colabSampler?: unknown;
+    colabScheduler?: unknown;
+  } | null;
 }) {
-  if (!snapshot || (snapshot.channel !== "colab" && snapshot.workflowModuleId !== COLAB_WORKFLOW_MODULE_ID)) {
-    return null;
-  }
-  return (
-    <div>
-      <span>采样器</span>
-      <strong>{colabSamplerFromValue(snapshot.colabSampler)}</strong>
-    </div>
-  );
+  return <VideoSamplingSnapshotMeta snapshot={snapshot} />;
 }
 
 /** Kept unconditional so existing Colab-generated video cards keep their badge even if disabled. */
@@ -191,6 +365,8 @@ export function ColabVideoChannelBadge({ comfyChannel }: { comfyChannel: unknown
 export type LocalChannelBackupInput = {
   primaryVideoResolution: number;
   primaryVideoSteps: number;
+  samplerName: string;
+  scheduler: string;
   h3LoraName: string;
   h3LoraStrength: number;
   h3LoraBypassed: boolean;
@@ -208,6 +384,8 @@ export function buildColabChannelSwitchPatch(
   const localBackup = {
     generationPrimaryResolution: backupInput.primaryVideoResolution,
     generationPrimaryVideoSteps: backupInput.primaryVideoSteps,
+    generationSamplerName: backupInput.samplerName,
+    generationScheduler: backupInput.scheduler,
     generationLoraName: backupInput.h3LoraName,
     generationLoraStrength: backupInput.h3LoraStrength,
     generationLoraBypassed: backupInput.h3LoraBypassed,
@@ -248,5 +426,6 @@ export function buildLocalChannelRestorePatch(
   };
   delete nextContent.localChannelBackup;
   delete nextContent.generationColabSampler;
+  delete nextContent.generationColabScheduler;
   return nextContent;
 }

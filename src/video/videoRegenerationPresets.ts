@@ -3,7 +3,8 @@ import type { VideoRegenerationDraft, VideoRegenerationNumericField } from "../C
 export type VideoRegenerationSettings = Pick<VideoRegenerationDraft,
   Exclude<VideoRegenerationNumericField, `secondary${string}` | "durationSeconds"> | "styleLoras">
   & Partial<Pick<VideoRegenerationDraft, Extract<VideoRegenerationNumericField, `secondary${string}`>
-    | "loraName" | "loraBypassed" | "diffusionModelName" | "secondaryLoraName" | "secondaryLoraBypassed">>;
+    | "loraName" | "loraBypassed" | "diffusionModelName" | "secondaryLoraName" | "secondaryLoraBypassed"
+    | "samplerName" | "scheduler">>;
 export interface VideoRegenerationPreset {
   id: string;
   name: string;
@@ -42,6 +43,10 @@ export function reorderVideoRegenerationPresets(collection: VideoRegenerationPre
 }
 
 export function videoPresetNodePatch(settings: VideoRegenerationSettings, sharedSteps: boolean) {
+  const samplerName = typeof settings.samplerName === "string" && settings.samplerName.trim()
+    ? settings.samplerName.trim() : "euler";
+  const scheduler = typeof settings.scheduler === "string" && settings.scheduler.trim()
+    ? settings.scheduler.trim() : "beta";
   return {
     generationPrimaryResolution: settings.primaryResolutionMegapixels,
     generationPrimaryUpscaleFactor: settings.primaryUpscaleFactor,
@@ -50,6 +55,8 @@ export function videoPresetNodePatch(settings: VideoRegenerationSettings, shared
     ...(settings.loraBypassed !== undefined ? { generationLoraBypassed: settings.loraBypassed } : {}),
     generationPrimaryVideoSteps: settings.primaryVideoSteps,
     generationPrimaryAudioSteps: sharedSteps ? settings.primaryVideoSteps : settings.primaryAudioSteps,
+    generationSamplerName: samplerName,
+    generationScheduler: scheduler,
     generationPrimaryBrightness: settings.primaryBrightness,
     generationPrimaryContrast: settings.primaryContrast,
     generationPrimarySaturation: settings.primarySaturation,
@@ -102,15 +109,41 @@ export function videoNodeSecondaryColors(
   };
 }
 
+const SAMPLING_FIELD_DEFAULTS = {
+  samplerName: "euler",
+  scheduler: "beta",
+  colabSampler: "euler",
+  colabScheduler: "beta",
+} as const;
+
+type SamplingFieldKey = keyof typeof SAMPLING_FIELD_DEFAULTS;
+
+function normalizedSamplingValue(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value.trim() : fallback;
+}
+
 export function matchingVideoRegenerationPreset(
   collection: VideoRegenerationPresetCollection,
   settings: VideoRegenerationSettings | null,
 ): VideoRegenerationPreset | undefined {
   if (!settings) return undefined;
   const matches = collection.presets.filter((preset) => {
-    const { styleLoras, ...parameters } = presetOnlySettings(settings);
+    const { styleLoras, ...parameters } = presetOnlySettings(settings) as VideoRegenerationSettings & Record<string, unknown>;
+    const savedMap = preset.settings as VideoRegenerationSettings & Record<string, unknown>;
+    for (const field of Object.keys(SAMPLING_FIELD_DEFAULTS) as SamplingFieldKey[]) {
+      if (parameters[field] !== undefined || savedMap[field] !== undefined) {
+        const fallback = SAMPLING_FIELD_DEFAULTS[field];
+        if (
+          normalizedSamplingValue(parameters[field], fallback)
+          !== normalizedSamplingValue(savedMap[field], fallback)
+        ) {
+          return false;
+        }
+      }
+    }
     if (!Object.entries(parameters).every(([key, value]) => {
-      const saved = preset.settings[key as keyof typeof parameters];
+      if (key in SAMPLING_FIELD_DEFAULTS) return true;
+      const saved = savedMap[key];
       if ((key.startsWith("secondary") || key === "loraName" || key === "loraBypassed") && saved === undefined) return true;
       return typeof value === "number" && typeof saved === "number"
         ? Math.abs(value - saved) < 1e-9

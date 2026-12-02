@@ -25,18 +25,18 @@ use uuid::Uuid;
 use crate::{
     app_backup::{self, BackupSummary, RestoreSummary},
     models::{
-        AppLockStatus, CancelFolderResult, ComfyClientTaskStatus, ComfyImageSubmitInput,
-        ComfyImageUpscaleInput, ComfyOutputFile, ComfyQueueSummary, ComfySubmitInput,
-        ComfySubmitResult, CreateEdgeInput, CreateEmptyFolderInput, CreateEmptyFolderResult,
-        CreateNodeInput, CreateNodeResult, CreateProjectInput, DeleteFolderResult,
-        DeleteNodesInput, DeletedBatch, EdgeRecord, FolderActionInput, GroupNodesIntoFolderInput,
-        GroupNodesIntoFolderResult, GroupRelatedNodesIntoFolderInput, H3StyleLora,
-        MergeFoldersInput, MergeFoldersResult, NodeRecord, ReplaceNodeAndDeleteInput,
-        ReplaceNodeAndDeleteResult, ResizeImageResult, RestoreNodeReplacementInput,
-        RestoreNodeReplacementResult, RuntimeInfo, SetAppLockInput, SetProjectPreviewImageInput,
-        SetProjectPrivacyInput, UndoCancelFolderInput, UndoDeleteFolderInput,
-        UndoFolderGroupingInput, UndoFolderMergeInput, UpdateNodeInput, UpdateProjectInput,
-        WorkspaceSnapshot,
+        normalize_h3_sampler, normalize_h3_scheduler, AppLockStatus, CancelFolderResult,
+        ComfyClientTaskStatus, ComfyImageSubmitInput, ComfyImageUpscaleInput, ComfyOutputFile,
+        ComfyQueueSummary, ComfySubmitInput, ComfySubmitResult, CreateEdgeInput,
+        CreateEmptyFolderInput, CreateEmptyFolderResult, CreateNodeInput, CreateNodeResult,
+        CreateProjectInput, DeleteFolderResult, DeleteNodesInput, DeletedBatch, EdgeRecord,
+        FolderActionInput, GroupNodesIntoFolderInput, GroupNodesIntoFolderResult,
+        GroupRelatedNodesIntoFolderInput, H3StyleLora, MergeFoldersInput, MergeFoldersResult,
+        NodeRecord, ReplaceNodeAndDeleteInput, ReplaceNodeAndDeleteResult, ResizeImageResult,
+        RestoreNodeReplacementInput, RestoreNodeReplacementResult, RuntimeInfo, SetAppLockInput,
+        SetProjectPreviewImageInput, SetProjectPrivacyInput, UndoCancelFolderInput,
+        UndoDeleteFolderInput, UndoFolderGroupingInput, UndoFolderMergeInput, UpdateNodeInput,
+        UpdateProjectInput, WorkspaceSnapshot,
     },
     workflow_modules::{
         self, SaveWorkflowModuleInput, WorkflowAdapter, WorkflowBindings, WorkflowInputContract,
@@ -1654,6 +1654,65 @@ pub async fn get_comfyui_h3_diffusion_models(
     ))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct H3SamplingOptions {
+    pub sampler_options: Vec<String>,
+    pub scheduler_options: Vec<String>,
+}
+
+async fn fetch_h3_object_combo_options(
+    client: &Client,
+    server_url: &str,
+    class_type: &str,
+    input_name: &str,
+) -> Vec<String> {
+    let Ok(mut url) = Url::parse(server_url) else {
+        return Vec::new();
+    };
+    {
+        let Ok(mut segments) = url.path_segments_mut() else {
+            return Vec::new();
+        };
+        segments.pop_if_empty().push("object_info").push(class_type);
+    }
+    let Ok(response) = client.get(url).send().await else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(info) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    crate::workflow_v2::submit::combo_choices(&info, class_type, input_name)
+}
+
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+pub async fn get_comfyui_h3_sampling_options(
+    server_url: String,
+) -> Result<H3SamplingOptions, String> {
+    let parsed_server =
+        Url::parse(server_url.trim()).map_err(|error| format!("ComfyUI 地址无效：{error}"))?;
+    if parsed_server.scheme() != "http" && parsed_server.scheme() != "https" {
+        return Err("ComfyUI 地址只允许 http 或 https".to_owned());
+    }
+    let server_url = server_url.trim().trim_end_matches('/');
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("创建 ComfyUI 客户端失败：{error}"))?;
+    let (sampler_options, scheduler_options) = tokio::join!(
+        fetch_h3_object_combo_options(&client, server_url, "KSamplerSelect", "sampler_name"),
+        fetch_h3_object_combo_options(&client, server_url, "BasicScheduler", "scheduler"),
+    );
+    Ok(H3SamplingOptions {
+        sampler_options,
+        scheduler_options,
+    })
+}
+
 fn workflow_inputs_mut<'a>(
     workflow: &'a mut Value,
     node_id: &str,
@@ -2184,6 +2243,41 @@ pub(crate) fn configure_h3_sampler(
         )?;
     }
     Ok(())
+}
+
+/// Patches the primary `BasicScheduler` node (`primary_steps_node_id`, e.g. `124`) `scheduler`
+/// input when present; leaves secondary pass scheduler nodes (e.g. `391`) untouched.
+pub(crate) fn configure_h3_scheduler(
+    workflow: &mut Value,
+    scheduler_name: Option<&str>,
+    bindings: &WorkflowBindings,
+) -> Result<(), String> {
+    let Some(scheduler_name) = scheduler_name else {
+        return Ok(());
+    };
+    let scheduler_name = normalize_h3_scheduler(Some(scheduler_name))?;
+    let primary_steps_node_id = if bindings.primary_steps_node_id.trim().is_empty() {
+        bindings.primary_sampler_node_id.trim()
+    } else {
+        bindings.primary_steps_node_id.trim()
+    };
+    if primary_steps_node_id.is_empty() {
+        return Ok(());
+    }
+    let has_scheduler = workflow
+        .get(primary_steps_node_id)
+        .and_then(|node| node.get("inputs"))
+        .and_then(Value::as_object)
+        .is_some_and(|inputs| inputs.contains_key("scheduler"));
+    if !has_scheduler {
+        return Ok(());
+    }
+    set_workflow_input(
+        workflow,
+        primary_steps_node_id,
+        "scheduler",
+        Value::String(scheduler_name),
+    )
 }
 
 fn configure_h3_primary_upscale(
@@ -4171,26 +4265,57 @@ async fn submit_comfyui_workflow_inner(
     if input.prompt.trim().is_empty() {
         return Err("提示词不能为空".to_owned());
     }
-    let (workflow_path, adapter, sampler_name, mut preloaded_colab_workflow) = if input.colab_mode {
-        let (adapter, workflow, sampler_name) =
-            crate::colab_channel::workflow::prepare_colab_submission_input(&mut input)?;
-        (String::new(), adapter, sampler_name, Some(workflow))
-    } else if let Some(module_id) = input.workflow_module_id.as_deref() {
-        let module = workflow_modules::get(workflow_modules_dir, module_id)?;
-        (
-            module.workflow_path,
-            module.adapter,
-            module.manifest.defaults.sampler_name,
-            None,
-        )
-    } else {
-        (
-            input.workflow_path.clone(),
-            workflow_modules::WorkflowAdapter::without_module(),
-            None,
-            None,
-        )
+    let resolve_local_sampler = |default_sampler: Option<String>| -> Result<Option<String>, String> {
+        match input.sampler_name.as_deref() {
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return Err("K采样器不能为空".to_owned());
+                }
+                Ok(Some(normalize_h3_sampler(Some(raw))?))
+            }
+            None => Ok(default_sampler),
+        }
     };
+    let resolve_local_scheduler = || -> Result<Option<String>, String> {
+        match input.scheduler.as_deref() {
+            Some(raw) => {
+                if raw.trim().is_empty() {
+                    return Err("基本调度器不能为空".to_owned());
+                }
+                Ok(Some(normalize_h3_scheduler(Some(raw))?))
+            }
+            None => Ok(None),
+        }
+    };
+    let (workflow_path, adapter, sampler_name, scheduler_name, mut preloaded_colab_workflow) =
+        if input.colab_mode {
+            let (adapter, workflow, sampler_name, scheduler_name) =
+                crate::colab_channel::workflow::prepare_colab_submission_input(&mut input)?;
+            (
+                String::new(),
+                adapter,
+                sampler_name,
+                scheduler_name,
+                Some(workflow),
+            )
+        } else if let Some(module_id) = input.workflow_module_id.as_deref() {
+            let module = workflow_modules::get(workflow_modules_dir, module_id)?;
+            (
+                module.workflow_path,
+                module.adapter,
+                resolve_local_sampler(module.manifest.defaults.sampler_name)?,
+                resolve_local_scheduler()?,
+                None,
+            )
+        } else {
+            (
+                input.workflow_path.clone(),
+                workflow_modules::WorkflowAdapter::without_module(),
+                resolve_local_sampler(None)?,
+                resolve_local_scheduler()?,
+                None,
+            )
+        };
     let adapter_variant = adapter.variant.clone();
     let contract = &adapter.input_contract;
     let bindings = &adapter.bindings;
@@ -4364,6 +4489,7 @@ async fn submit_comfyui_workflow_inner(
     configure_h3_diffusion_model(&mut workflow, diffusion_model_name, bindings)?;
     // Before any upload: a wrong sampler declaration or setting submits nothing.
     configure_h3_sampler(&mut workflow, sampler_name.as_deref(), bindings)?;
+    configure_h3_scheduler(&mut workflow, scheduler_name.as_deref(), bindings)?;
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))

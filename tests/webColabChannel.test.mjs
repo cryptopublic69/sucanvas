@@ -21,7 +21,9 @@ const {
 const {
   COLAB_ALLOWED_LORAS,
   COLAB_DEFAULT_SAMPLER,
+  COLAB_DEFAULT_SCHEDULER,
   COLAB_FALLBACK_SAMPLERS,
+  COLAB_FALLBACK_SCHEDULERS,
   COLAB_PROFILE_MODELS,
   colabGeneratedVideoWorkflowLabel,
   colabPresetNodePatch,
@@ -29,6 +31,9 @@ const {
   colabSamplerFromContent,
   colabSamplerFromValue,
   colabSamplerSelectOptions,
+  colabSchedulerFromContent,
+  colabSchedulerFromValue,
+  colabSchedulerSelectOptions,
   colabSubmitInputExtras,
   colabWorkflowDefaultSettings,
   isAllowedColabLoraName,
@@ -479,16 +484,25 @@ test("canvas and colab modules have no synchronous const/let TDZ references", as
   assert.deepEqual(hits, []);
 });
 
-test("colab sampler defaults to euler, persists per profile, backfills legacy presets, and builds submit extras", () => {
+test("colab sampler and scheduler default to euler + beta, list full options, backfill legacy presets, and build submit extras", () => {
   assert.equal(COLAB_DEFAULT_SAMPLER, "euler");
+  assert.equal(COLAB_DEFAULT_SCHEDULER, "beta");
+  assert.equal(COLAB_FALLBACK_SAMPLERS.length, 64);
+  assert.equal(COLAB_FALLBACK_SCHEDULERS.length, 12);
   assert.equal(colabSamplerFromValue(undefined), "euler");
   assert.equal(colabSamplerFromValue("  "), "euler");
   assert.equal(colabSamplerFromValue(" lcm "), "lcm");
   assert.equal(colabSamplerFromContent({}), "euler");
   assert.equal(colabSamplerFromContent({ generationColabSampler: "dpmpp_2m" }), "dpmpp_2m");
+  assert.equal(colabSchedulerFromValue(undefined), "beta");
+  assert.equal(colabSchedulerFromValue("  "), "beta");
+  assert.equal(colabSchedulerFromValue(" karras "), "karras");
+  assert.equal(colabSchedulerFromContent({}), "beta");
+  assert.equal(colabSchedulerFromContent({ generationColabScheduler: "simple" }), "simple");
 
   const defaultSettings = colabWorkflowDefaultSettings("dasiwa");
   assert.equal(defaultSettings.colabSampler, "euler");
+  assert.equal(defaultSettings.colabScheduler, "beta");
 
   const storage = createMemoryStorage();
   saveColabVideoPresets(storage, "dasiwa", {
@@ -497,11 +511,11 @@ test("colab sampler defaults to euler, persists per profile, backfills legacy pr
       {
         id: "p-lcm",
         name: "DaSiWa LCM",
-        settings: { ...colabWorkflowDefaultSettings("dasiwa"), colabSampler: "lcm" },
+        settings: { ...colabWorkflowDefaultSettings("dasiwa"), colabSampler: "lcm", colabScheduler: "simple" },
       },
     ],
   });
-  // Legacy preset stored before colabSampler existed backfills to euler without touching other fields.
+  // Legacy preset stored before colabSampler / colabScheduler existed backfills to euler + beta without touching other fields.
   storage.setItem(colabPresetStorageKey("cobijada"), JSON.stringify({
     defaultPresetId: "legacy-cbj",
     presets: [
@@ -528,24 +542,33 @@ test("colab sampler defaults to euler, persists per profile, backfills legacy pr
 
   const loadedDasiwa = loadColabVideoPresets(storage, "dasiwa", parseSettings);
   assert.equal(loadedDasiwa.presets[0].settings.colabSampler, "lcm");
+  assert.equal(loadedDasiwa.presets[0].settings.colabScheduler, "simple");
   const loadedCobijada = loadColabVideoPresets(storage, "cobijada", parseSettings);
   assert.equal(loadedCobijada.presets[0].settings.colabSampler, "euler");
+  assert.equal(loadedCobijada.presets[0].settings.colabScheduler, "beta");
 
-  const patch = colabPresetNodePatch({ ...colabWorkflowDefaultSettings("dasiwa"), colabSampler: "res_multistep" });
+  const patch = colabPresetNodePatch({ ...colabWorkflowDefaultSettings("dasiwa"), colabSampler: "res_multistep", colabScheduler: "karras" });
   assert.equal(patch.generationColabSampler, "res_multistep");
+  assert.equal(patch.generationColabScheduler, "karras");
 
-  assert.deepEqual(colabSubmitInputExtras("local", { colabSampler: "lcm" }), {});
-  assert.deepEqual(colabSubmitInputExtras("colab", {}), { colabSampler: "euler" });
-  assert.deepEqual(colabSubmitInputExtras("colab", { colabSampler: "lcm" }), { colabSampler: "lcm" });
+  assert.deepEqual(colabSubmitInputExtras("local", { colabSampler: "lcm", colabScheduler: "simple" }), {});
+  assert.deepEqual(colabSubmitInputExtras("colab", {}), { colabSampler: "euler", colabScheduler: "beta" });
+  assert.deepEqual(colabSubmitInputExtras("colab", { colabSampler: "lcm", colabScheduler: "karras" }), { colabSampler: "lcm", colabScheduler: "karras" });
 
   const fallbackOpts = colabSamplerSelectOptions([], "custom_sampler");
   assert.equal(fallbackOpts[0].value, "euler");
   assert.equal(fallbackOpts[0].label, "euler（默认）");
-  assert.ok(fallbackOpts.some((opt) => opt.value === COLAB_FALLBACK_SAMPLERS[1]));
+  assert.ok(fallbackOpts.some((opt) => opt.value === "res_2m"));
   assert.ok(fallbackOpts.some((opt) => opt.value === "custom_sampler"));
 
   const liveOpts = colabSamplerSelectOptions(["lcm", "euler", "uni_pc"], "euler");
   assert.deepEqual(liveOpts.map((opt) => opt.value), ["euler", "lcm", "uni_pc"]);
+
+  const schedulerFallback = colabSchedulerSelectOptions([], "custom_sched");
+  assert.equal(schedulerFallback[0].value, "beta");
+  assert.equal(schedulerFallback[0].label, "beta（默认）");
+  assert.ok(schedulerFallback.some((opt) => opt.value === "FlowMatchEulerDiscreteScheduler"));
+  assert.ok(schedulerFallback.some((opt) => opt.value === "custom_sched"));
 });
 
 test("video regeneration dialog exposes local/colab channel switch and preserves switched channel on submit", async () => {

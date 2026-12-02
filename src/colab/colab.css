@@ -12,16 +12,33 @@
 .colab-profile-refresh-button { flex: 0 0 auto; height: 36px; padding: 0 12px; }
 .colab-sampler-row { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; position: relative; color: #9ea5b3; font-size: calc(12px + var(--ui-font-adjust)); }
 .colab-sampler-row > span { color: #9ea5b3; white-space: nowrap; }
-.colab-sampler-row:has(.settings-custom-select-toggle[aria-expanded="true"]) { z-index: 32; }
+.colab-sampler-row:has(.settings-custom-select-toggle[aria-expanded="true"]),
+.video-sampler-scheduler-row:has(.settings-custom-select-toggle[aria-expanded="true"]) { z-index: 32; }
 .canvas-node.kind-video-generation:has(.colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"]),
-.kind-video-generation .video-node-body:has(.colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"]) { overflow: visible; }
+.kind-video-generation .video-node-body:has(.colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"]),
+.canvas-node.kind-video-generation:has(.video-sampler-scheduler-row .settings-custom-select-toggle[aria-expanded="true"]),
+.kind-video-generation .video-node-body:has(.video-sampler-scheduler-row .settings-custom-select-toggle[aria-expanded="true"]) { overflow: visible; }
+.video-sampler-scheduler-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 6px; min-width: 0; position: relative; color: #9ea5b3; font-size: calc(12px + var(--ui-font-adjust)); }
+.video-sampler-scheduler-field { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px; min-width: 0; position: relative; }
+.video-sampler-scheduler-field:has(.settings-custom-select-toggle[aria-expanded="true"]) { z-index: 33; }
+.video-sampler-scheduler-field > span { color: #9ea5b3; white-space: nowrap; font-size: calc(11.5px + var(--ui-font-adjust)); }
+.video-sampler-scheduler-row .settings-custom-select-toggle { height: 31px; gap: 4px; padding: 0 7px 0 8px; color: #dce1ec; background: #141821; border-color: #2f3646; border-radius: 7px; font-size: calc(12px + var(--ui-font-adjust)); }
+.video-sampler-scheduler-row .settings-custom-select-toggle:hover,
+.video-sampler-scheduler-row .settings-custom-select-toggle[aria-expanded="true"] { background: #1d2330; border-color: #48546d; box-shadow: none; }
+.video-sampler-scheduler-row.is-colab .settings-custom-select-toggle { color: #d8d3ff; background: #1c1a2c; border-color: #4e477e; }
+.video-sampler-scheduler-row.is-colab .settings-custom-select-toggle:hover,
+.video-sampler-scheduler-row.is-colab .settings-custom-select-toggle[aria-expanded="true"] { background: #292541; border-color: #655c9e; box-shadow: none; }
+.video-sampler-scheduler-row .settings-custom-select-menu,
+.colab-sampler-row .settings-custom-select-menu { min-width: 100%; width: max-content; max-width: 260px; max-height: 280px; }
+.video-sampler-scheduler-row .settings-custom-select-menu > button,
+.colab-sampler-row .settings-custom-select-menu > button { font-size: calc(12px + var(--ui-font-adjust)); }
+.video-regeneration-sampling-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; }
 .colab-sampler-row .settings-custom-select-toggle { height: 33px; gap: 4px; padding: 0 7px 0 8px; color: #d8d3ff; background: #1c1a2c; border-color: #4e477e; border-radius: 7px; font-size: calc(12.5px + var(--ui-font-adjust)); }
 .colab-sampler-row .settings-custom-select-toggle:hover,
 .colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"] { background: #292541; border-color: #655c9e; box-shadow: none; }
-.colab-sampler-row .settings-custom-select-menu { width: 100%; }
-.colab-sampler-row .settings-custom-select-menu > button { font-size: calc(12.5px + var(--ui-font-adjust)); }
-.colab-regeneration-sampler-field { position: relative; }
+.colab-regeneration-sampler-field { position: relative; min-width: 0; }
 .colab-regeneration-sampler-field .settings-custom-select { margin-top: 6px; }
+.colab-regeneration-sampler-field .settings-custom-select-menu { min-width: 100%; max-height: 280px; }
 .colab-regeneration-sampler-field:has(.settings-custom-select-toggle[aria-expanded="true"]) { z-index: 35; }
 .comfy-monitor-source.is-colab { color: #d8d0ff; background: rgba(139, 124, 246, .26); }
 
@@ -32,8 +49,16 @@
 :root[data-theme="light"] .video-locked-value { color: #4a4096; background: #f2efff; border-color: #b7aee8; }
 :root[data-theme="light"] .video-locked-value.is-offline { color: #9c2b2e; background: #fdecec; border-color: #e49c9e; }
 :root[data-theme="light"] .colab-sampler-row,
-:root[data-theme="light"] .colab-sampler-row > span { color: #5f6777; }
+:root[data-theme="light"] .colab-sampler-row > span,
+:root[data-theme="light"] .video-sampler-scheduler-row,
+:root[data-theme="light"] .video-sampler-scheduler-field > span { color: #5f6777; }
+:root[data-theme="light"] .video-sampler-scheduler-row .settings-custom-select-toggle { color: #2f3644; background: #ffffff; border-color: #d3d8e2; }
+:root[data-theme="light"] .video-sampler-scheduler-row .settings-custom-select-toggle:hover,
+:root[data-theme="light"] .video-sampler-scheduler-row .settings-custom-select-toggle[aria-expanded="true"] { color: #1f2530; background: #f3f5fa; border-color: #adb6c6; }
 :root[data-theme="light"] .colab-sampler-row .settings-custom-select-toggle,
 :root[data-theme="light"] .colab-sampler-row .settings-custom-select-toggle:hover,
-:root[data-theme="light"] .colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"] { color: #42378f; background: #ece9ff; border-color: #afa6df; }
+:root[data-theme="light"] .colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"],
+:root[data-theme="light"] .video-sampler-scheduler-row.is-colab .settings-custom-select-toggle,
+:root[data-theme="light"] .video-sampler-scheduler-row.is-colab .settings-custom-select-toggle:hover,
+:root[data-theme="light"] .video-sampler-scheduler-row.is-colab .settings-custom-select-toggle[aria-expanded="true"] { color: #42378f; background: #ece9ff; border-color: #afa6df; }
 :root[data-theme="light"] .comfy-monitor-source.is-colab { color: #4a3d9c; background: rgba(103, 91, 204, .16); }

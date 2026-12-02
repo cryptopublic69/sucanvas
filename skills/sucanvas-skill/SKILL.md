@@ -94,9 +94,9 @@ python3 scripts/sucanvas.py capabilities
   - **Switch or star a prompt version / adjust generator parameters WITHOUT generating**: use `update-node` (`features.promptVersionControl`):
     ```bash
     python3 scripts/sucanvas.py update-node --node-id "<textNodeId>" --active-version v7 --best-version v7
-    python3 scripts/sucanvas.py update-node --node-id "<genNodeId>" --duration 13 --aspect-ratio 16:9
+    python3 scripts/sucanvas.py update-node --node-id "<genNodeId>" --duration 13 --aspect-ratio 16:9 --sampler euler --scheduler beta
     ```
-    Switching `--active-version` on a `text` node automatically updates the card's active version in the live UI and syncs connected downstream generator duration unless `--no-sync-duration` is passed.
+    Switching `--active-version` on a `text` node automatically updates the card's active version in the live UI and syncs connected downstream generator duration unless `--no-sync-duration` is passed. On `local` and `colab` H3 jobs, you can also inspect `capabilities` `channels.<channel>.samplerOptions` / `schedulerOptions` and pass `--sampler` / `--scheduler` to `submit` or `update-node`.
   - Without `--prompt-file`, it directly triggers generation from the active version:
   ```bash
   python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>"

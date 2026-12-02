@@ -54,12 +54,21 @@ import {
   COLAB_PROFILE_LABELS,
   COLAB_PROFILE_MODELS,
   COLAB_WORKFLOW_MODULE_ID,
+  H3_DEFAULT_SAMPLER,
+  H3_FALLBACK_SAMPLERS,
+  H3_FALLBACK_SCHEDULERS,
   colabPresetNodePatch,
   colabProxyServerUrl,
   colabSamplerFromContent,
   colabSamplerFromValue,
+  colabSchedulerFromContent,
+  colabSchedulerFromValue,
   colabSubmitInputExtras,
   colabWorkflowDefaultSettings,
+  h3SamplerFromContent,
+  h3SamplerFromValue,
+  h3SchedulerFromContent,
+  h3SchedulerFromValue,
   isAllowedColabLoraName,
   resolveColabProfileForSnapshot,
   useColabChannel,
@@ -466,6 +475,20 @@ function videoRegenerationSettingsFromValue(value: unknown): VideoRegenerationSe
   if (source.secondaryLoraName !== undefined && typeof source.secondaryLoraName !== "string") return null;
   if (source.loraBypassed !== undefined && typeof source.loraBypassed !== "boolean") return null;
   if (source.secondaryLoraBypassed !== undefined && typeof source.secondaryLoraBypassed !== "boolean") return null;
+  let samplerName: string | undefined;
+  if (source.samplerName !== undefined) {
+    if (typeof source.samplerName !== "string") return null;
+    const trimmed = source.samplerName.trim();
+    if (!trimmed || trimmed.length > 128 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+    samplerName = trimmed;
+  }
+  let scheduler: string | undefined;
+  if (source.scheduler !== undefined) {
+    if (typeof source.scheduler !== "string") return null;
+    const trimmed = source.scheduler.trim();
+    if (!trimmed || trimmed.length > 128 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+    scheduler = trimmed;
+  }
   return {
     ...numbers, styleLoras,
     ...(typeof source.diffusionModelName === "string" && source.diffusionModelName.trim()
@@ -474,6 +497,8 @@ function videoRegenerationSettingsFromValue(value: unknown): VideoRegenerationSe
     ...(typeof source.secondaryLoraName === "string" ? { secondaryLoraName: source.secondaryLoraName.trim() } : {}),
     ...(typeof source.loraBypassed === "boolean" ? { loraBypassed: source.loraBypassed } : {}),
     ...(typeof source.secondaryLoraBypassed === "boolean" ? { secondaryLoraBypassed: source.secondaryLoraBypassed } : {}),
+    ...(samplerName !== undefined ? { samplerName } : {}),
+    ...(scheduler !== undefined ? { scheduler } : {}),
   };
 }
 
@@ -722,6 +747,8 @@ function CanvasWorkspace() {
   const [h3LoraPreference, setH3LoraPreference] = useState(h3LoraPreferenceFromStorage);
   const [h3DiffusionModelOptions, setH3DiffusionModelOptions] = useState<string[]>([DEFAULT_H3_DIFFUSION_MODEL_NAME]);
   const [h3DiffusionModelCatalogLoaded, setH3DiffusionModelCatalogLoaded] = useState(false);
+  const [h3SamplerOptions, setH3SamplerOptions] = useState<string[]>(() => [...H3_FALLBACK_SAMPLERS]);
+  const [h3SchedulerOptions, setH3SchedulerOptions] = useState<string[]>(() => [...H3_FALLBACK_SCHEDULERS]);
   const [h3DiffusionModelName, setH3DiffusionModelName] = useState(DEFAULT_H3_DIFFUSION_MODEL_NAME);
   const [selectedImageWorkflowModuleId, setSelectedImageWorkflowModuleId] = useState("");
   const [krea2DiffusionModelName, setKrea2DiffusionModelName] = useState("");
@@ -1331,6 +1358,44 @@ function CanvasWorkspace() {
       disposed = true;
     };
   }, [comfyUiServerUrl, defaultH3WorkflowModuleId, workflowModulesReady]);
+
+  useEffect(() => {
+    if (!workflowModulesReady) return;
+    const serverUrl = comfyUiServerUrl.trim();
+    if (!serverUrl) {
+      setH3SamplerOptions([...H3_FALLBACK_SAMPLERS]);
+      setH3SchedulerOptions([...H3_FALLBACK_SCHEDULERS]);
+      return;
+    }
+    let disposed = false;
+    void invoke<{ samplerOptions: string[]; schedulerOptions: string[] }>(
+      "get_comfyui_h3_sampling_options",
+      { serverUrl },
+    ).then((result) => {
+      if (disposed) return;
+      if (result.samplerOptions?.length) {
+        setH3SamplerOptions((current) => (
+          current.length === result.samplerOptions.length
+            && current.every((item, index) => item === result.samplerOptions[index])
+            ? current
+            : result.samplerOptions
+        ));
+      }
+      if (result.schedulerOptions?.length) {
+        setH3SchedulerOptions((current) => (
+          current.length === result.schedulerOptions.length
+            && current.every((item, index) => item === result.schedulerOptions[index])
+            ? current
+            : result.schedulerOptions
+        ));
+      }
+    }).catch(() => {
+      // Keep fallback or last known ComfyUI sampler/scheduler catalog while offline.
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [comfyUiServerUrl, workflowModulesReady]);
 
   const toggleTheme = () => setTheme((current) => current === "dark" ? "light" : "dark");
 
@@ -3953,7 +4018,16 @@ function CanvasWorkspace() {
       workflowModuleId: isColabGenerator ? COLAB_WORKFLOW_MODULE_ID : (workflowModule?.id ?? ""),
       workflowModuleRevision: isColabGenerator ? (colab.profileStatus?.effectiveProfile ?? "") : (workflowModule?.revision ?? ""),
       channel: generatorChannel,
-      ...(isColabGenerator ? { colabSampler: colabSamplerFromContent(generator.content) } : {}),
+      ...(isColabGenerator ? {
+        colabSampler: colabSamplerFromContent(generator.content),
+        colabScheduler: colabSchedulerFromContent(generator.content),
+      } : !isExternalGenerator ? {
+        samplerName: h3SamplerFromContent(
+          generator.content,
+          workflowModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER,
+        ),
+        scheduler: h3SchedulerFromContent(generator.content),
+      } : {}),
       ...(isExternalGenerator && externalModelSpec ? {
         externalProvider: generatorChannel,
         externalProviderLabel: EXTERNAL_PROVIDER_LABELS[generatorChannel],
@@ -4704,6 +4778,7 @@ function CanvasWorkspace() {
         ...snapshot,
         channel: "colab",
         colabSampler: colabSamplerFromValue(snapshot.colabSampler),
+        colabScheduler: colabSchedulerFromValue(snapshot.colabScheduler),
         workflowModuleId: COLAB_WORKFLOW_MODULE_ID,
         workflowModuleRevision: activeColabProfile,
         diffusionModelName: lockedModelName,
@@ -4728,9 +4803,14 @@ function CanvasWorkspace() {
             diffusionModelName: lockedModelName,
             primaryAudioSteps: preset.settings.primaryVideoSteps,
             colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler),
+            colabScheduler: colabSchedulerFromValue((preset.settings as ColabVideoPresetSettings).colabScheduler),
           },
         })),
-      }, withColabSamplerSetting(videoRegenerationSettingsFromValue(snapshot), snapshot.colabSampler));
+      }, withColabSamplerSetting(
+        videoRegenerationSettingsFromValue(snapshot),
+        snapshot.colabSampler,
+        snapshot.colabScheduler,
+      ));
       snapshot = { ...snapshot, presetName: matchedColabPreset?.name ?? "自定义参数" };
       livePreviewNodeId = COLAB_LIVE_PREVIEW_NODE_ID;
     } else {
@@ -4761,8 +4841,11 @@ function CanvasWorkspace() {
         rejectSubmission(`无法执行：${message}`);
         return;
       }
+      const localSamplerDefault = configuredModule.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER;
       snapshot = {
         ...snapshot,
+        samplerName: h3SamplerFromValue(snapshot.samplerName, localSamplerDefault),
+        scheduler: h3SchedulerFromValue(snapshot.scheduler),
         primaryUpscaleFactorRecorded: true,
         styleLorasRecorded: true,
         primaryStyleLoras: usedStyleLoras(snapshot.styleLoras),
@@ -5086,6 +5169,12 @@ function CanvasWorkspace() {
           audioPaths: snapshot.audioPaths,
           videoPaths: snapshot.videoPaths,
           secondarySource: null,
+          ...(executionChannel === "local"
+            ? {
+              samplerName: snapshot.samplerName,
+              scheduler: snapshot.scheduler,
+            }
+            : {}),
           ...colabSubmitInputExtras(executionChannel, snapshot),
         },
       });
@@ -5771,6 +5860,16 @@ function CanvasWorkspace() {
         colabSampler: colabSamplerFromValue(
           (savedSettings as ColabVideoPresetSettings | undefined)?.colabSampler ?? snapshot.colabSampler,
         ),
+        colabScheduler: colabSchedulerFromValue(
+          (savedSettings as ColabVideoPresetSettings | undefined)?.colabScheduler ?? snapshot.colabScheduler,
+        ),
+      } : {}),
+      ...(!colabProfile ? {
+        samplerName: h3SamplerFromValue(
+          savedSettings?.samplerName ?? snapshot.samplerName,
+          workflowModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER,
+        ),
+        scheduler: h3SchedulerFromValue(savedSettings?.scheduler ?? snapshot.scheduler),
       } : {}),
       ...(savedSettings && !colabProfile && workflowUsesSharedPrimarySteps(workflowModule)
         ? { primaryAudioSteps: savedSettings.primaryVideoSteps }
@@ -5786,12 +5885,17 @@ function CanvasWorkspace() {
               settings: {
                 ...preset.settings,
                 colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler),
+                colabScheduler: colabSchedulerFromValue((preset.settings as ColabVideoPresetSettings).colabScheduler),
               },
             })),
           }
           : presetCollection,
         colabProfile
-          ? withColabSamplerSetting(videoRegenerationSettingsFromValue(draft), draft.colabSampler)
+          ? withColabSamplerSetting(
+            videoRegenerationSettingsFromValue(draft),
+            draft.colabSampler,
+            draft.colabScheduler,
+          )
           : videoRegenerationSettingsFromValue(draft),
       )
       : defaultPreset;
@@ -5824,12 +5928,19 @@ function CanvasWorkspace() {
           diffusionModelName: preset.settings.diffusionModelName ?? videoRegenerationDraft.diffusionModelName,
           primaryAudioSteps: sharedSteps ? preset.settings.primaryVideoSteps : preset.settings.primaryAudioSteps,
           ...(colabProfile
-            ? { colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler) }
+            ? {
+              colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler),
+              colabScheduler: colabSchedulerFromValue((preset.settings as ColabVideoPresetSettings).colabScheduler),
+            }
             : {}),
         },
       })),
     }, colabProfile
-      ? withColabSamplerSetting(videoRegenerationSettingsFromValue(videoRegenerationDraft), videoRegenerationDraft.colabSampler)
+      ? withColabSamplerSetting(
+        videoRegenerationSettingsFromValue(videoRegenerationDraft),
+        videoRegenerationDraft.colabSampler,
+        videoRegenerationDraft.colabScheduler,
+      )
       : videoRegenerationSettingsFromValue(videoRegenerationDraft));
     return !matchedPreset || videoRegenerationPresetName.trim() !== selectedPreset.name;
   }, [activeVideoRegenerationPresets, videoRegenerationDraft, workflowModules, selectedVideoRegenerationPresetId, videoRegenerationPresetName]);
@@ -5887,8 +5998,17 @@ function CanvasWorkspace() {
         primaryAudioSteps: sharedSteps
           ? preset.settings.primaryVideoSteps : preset.settings.primaryAudioSteps,
         ...(colabProfile
-          ? { colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler) }
-          : {}),
+          ? {
+            colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler),
+            colabScheduler: colabSchedulerFromValue((preset.settings as ColabVideoPresetSettings).colabScheduler),
+          }
+          : {
+            samplerName: h3SamplerFromValue(
+              preset.settings.samplerName,
+              module?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER,
+            ),
+            scheduler: h3SchedulerFromValue(preset.settings.scheduler),
+          }),
         useSnapshotSettings: false,
       };
     });
@@ -5925,7 +6045,10 @@ function CanvasWorkspace() {
         loraBypassed: nextLoraBypassed,
         secondaryLoraBypassed: true,
         styleLoras: allowedStyleLoras,
+        samplerName: undefined,
+        scheduler: undefined,
         colabSampler: colabSamplerFromValue((nextSettings as ColabVideoPresetSettings).colabSampler),
+        colabScheduler: colabSchedulerFromValue((nextSettings as ColabVideoPresetSettings).colabScheduler),
         useSnapshotSettings: false,
       }));
       return;
@@ -5959,7 +6082,13 @@ function CanvasWorkspace() {
         ...current,
         colabProfile: undefined,
         colabSampler: undefined,
+        colabScheduler: undefined,
         ...(base ?? {}),
+        samplerName: h3SamplerFromValue(
+          base?.samplerName ?? current.originalSnapshot.samplerName,
+          fallbackLocalModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER,
+        ),
+        scheduler: h3SchedulerFromValue(base?.scheduler ?? current.originalSnapshot.scheduler),
         diffusionModelName,
         primaryResolutionMegapixels: base?.primaryResolutionMegapixels ?? current.originalSnapshot.primaryResolutionMegapixels,
         secondaryResolutionMegapixels: base?.secondaryResolutionMegapixels ?? current.originalSnapshot.secondaryResolutionMegapixels,
@@ -6019,13 +6148,18 @@ function CanvasWorkspace() {
         primaryUpscaleFactor: 1,
         primaryAudioSteps: settings.primaryVideoSteps,
         colabSampler: colabSamplerFromValue(videoRegenerationDraft.colabSampler),
+        colabScheduler: colabSchedulerFromValue(videoRegenerationDraft.colabScheduler),
         styleLoras: settings.styleLoras.map((slot) => ({
           ...slot,
           applyToSecondary: false,
           applyToSecondPass: false,
         })),
       }
-      : settings;
+      : {
+        ...settings,
+        samplerName: h3SamplerFromValue(videoRegenerationDraft.samplerName),
+        scheduler: h3SchedulerFromValue(videoRegenerationDraft.scheduler),
+      };
     const preset = { id, name, settings: normalizedSettings };
     const existing = targetCollection.presets.some((entry) => entry.id === id);
     const next = {
@@ -6222,7 +6356,20 @@ function CanvasWorkspace() {
       primarySaturation: Math.round(draft.primarySaturation * 100) / 100,
       refImageSize: draft.refImageSize,
       refImageSizeRecorded: true,
-      colabSampler: isColabSubmission ? colabSamplerFromValue(draft.colabSampler) : undefined,
+      ...(isColabSubmission ? {
+        colabSampler: colabSamplerFromValue(draft.colabSampler),
+        colabScheduler: colabSchedulerFromValue(draft.colabScheduler),
+        samplerName: undefined,
+        scheduler: undefined,
+      } : {
+        samplerName: h3SamplerFromValue(
+          draft.samplerName,
+          localWorkflowModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER,
+        ),
+        scheduler: h3SchedulerFromValue(draft.scheduler),
+        colabSampler: undefined,
+        colabScheduler: undefined,
+      }),
     };
     setVideoRegenerationDraft(null);
     try {
@@ -7375,6 +7522,8 @@ function CanvasWorkspace() {
           videoRegenerationPresets,
           h3LoraOptions,
           h3DiffusionModelOptions,
+          h3SamplerOptions,
+          h3SchedulerOptions,
           colab: colab.nodeContext,
           externalProviders: externalProviders.nodeContext,
           workflowPackages,
@@ -7428,7 +7577,7 @@ function CanvasWorkspace() {
         },
       };
     },
-    [videoUpscale.execute, videoUpscale.configure, activeComfyTaskCounts, activateTextInput, cancelVideoExecution, changeNode, colab.nodeContext, configureGeneratedVideoRegeneration, configureSecondarySample, copyText, deleteNode, deletePromptVersionFromNode, downloadGeneratedImage, downloadGeneratedVideo, executeSecondarySample, executeVideoNode, executeVideoNodeBatch, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, locateGeneratedImageOrigin, locateGeneratedVideoPrompt, markGeneratedVideoFullyPlayed, regenerateGeneratedVideo, rememberH3LoraPreference, removeInputFromVideoNode, reportExecutionCheck, resizeImageNode, revealGeneratedImage, revealGeneratedVideo, saveTextNodeImmediately, showGlobalNotice, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
+    [videoUpscale.execute, videoUpscale.configure, activeComfyTaskCounts, activateTextInput, cancelVideoExecution, changeNode, colab.nodeContext, configureGeneratedVideoRegeneration, configureSecondarySample, copyText, deleteNode, deletePromptVersionFromNode, downloadGeneratedImage, downloadGeneratedVideo, executeSecondarySample, executeVideoNode, executeVideoNodeBatch, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, h3SamplerOptions, h3SchedulerOptions, locateGeneratedImageOrigin, locateGeneratedVideoPrompt, markGeneratedVideoFullyPlayed, regenerateGeneratedVideo, rememberH3LoraPreference, removeInputFromVideoNode, reportExecutionCheck, resizeImageNode, revealGeneratedImage, revealGeneratedVideo, saveTextNodeImmediately, showGlobalNotice, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
   );
   makeFlowNodeRef.current = makeFlowNode;
 
@@ -11583,6 +11732,8 @@ function CanvasWorkspace() {
           && previousData.textInputs === textInputs
           && previousData.promptNodeTitle === promptNodeTitle
           && previousData.h3DiffusionModelOptions === h3DiffusionModelOptions
+          && previousData.h3SamplerOptions === h3SamplerOptions
+          && previousData.h3SchedulerOptions === h3SchedulerOptions
           && previousData.videoRegenerationPresets === videoRegenerationPresets
           && previousData.h3LoraOptions === h3LoraOptions
           && previousData.colab === colab.nodeContext
@@ -11612,6 +11763,8 @@ function CanvasWorkspace() {
             videoRegenerationPresets,
             h3LoraOptions,
             h3DiffusionModelOptions,
+            h3SamplerOptions,
+            h3SchedulerOptions,
             colab: colab.nodeContext,
             externalProviders: externalProviders.nodeContext,
             workflowPackages,
@@ -11630,7 +11783,7 @@ function CanvasWorkspace() {
       visibleNodeCache.current = nextCache;
       return results;
     },
-    [activeComfyTaskCounts, contentNodes, edges, relations, queuePositions, colab.nodeContext, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, searchLocatedNodeId, nodes, relationHighlightedIds, relationPromptVersionLabels, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
+    [activeComfyTaskCounts, contentNodes, edges, relations, queuePositions, colab.nodeContext, externalProviders.nodeContext, h3DiffusionModelOptions, h3LoraOptions, h3SamplerOptions, h3SchedulerOptions, searchLocatedNodeId, nodes, relationHighlightedIds, relationPromptVersionLabels, videoRegenerationPresets, workflowChoices, workflowChoicesVersion, workflowModuleDefaults, workflowModuleVisibleIds, workflowModules, workflowPackages],
   );
 
   const updateGuideOverlays = useCallback((nextAlignment: AlignmentGuide[], nextSpacing: SpacingGuide[]) => {
@@ -13395,6 +13548,8 @@ function CanvasWorkspace() {
         h3LoraOptions={videoRegenerationDraft?.colabProfile
           ? (colab.loraOptions.length ? colab.loraOptions : [...COLAB_ALLOWED_LORAS])
           : h3LoraOptions}
+        h3SamplerOptions={h3SamplerOptions}
+        h3SchedulerOptions={h3SchedulerOptions}
         colab={colab.nodeContext}
         saveVideoRegenerationSettings={saveVideoRegenerationSettings}
         presetCollection={activeVideoRegenerationPresets}

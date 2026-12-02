@@ -1,13 +1,13 @@
 import type { VideoRegenerationPresetCollection } from "./videoRegenerationPresets";
 import { orderedVideoRegenerationPresets } from "./videoRegenerationPresets";
-import { COLAB_PROFILE_LABELS, ColabRegenerationSamplerField, type ColabNodeContext } from "../colab";
+import { COLAB_PROFILE_LABELS, H3_DEFAULT_SAMPLER, VideoRegenerationSamplingFields, type ColabNodeContext } from "../colab";
 import { useEffect, useRef, useState } from "react";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, ChevronRight, ClipboardPaste, Copy, Dices, Eye, FileText, PanelRightClose, PanelRightOpen, Pencil, RotateCcw, Settings, X } from "lucide-react";
+import { Check, ClipboardPaste, Copy, Dices, Eye, FileText, PanelRightClose, PanelRightOpen, Pencil, RotateCcw, Settings, X } from "lucide-react";
 import { MarkdownPreview } from "../CanvasNode";
 import { StyleLoraEditor } from "../StyleLoraEditor";
-import { ModelParameterNumberInput, REF_IMAGE_SIZE_OPTIONS, VIDEO_REGENERATION_NUMBER_CONFIG, SettingsSelect, randomFixedSeed, h3DiffusionModelDisplayName, sameH3DiffusionModelName, h3LoraDisplayName, sameH3LoraName } from "../CanvasNode";
+import { ModelParameterNumberInput, REF_IMAGE_SIZE_OPTIONS, SettingsSelect, randomFixedSeed, h3DiffusionModelDisplayName, sameH3DiffusionModelName, h3LoraDisplayName, sameH3LoraName } from "../CanvasNode";
 import type { VideoRegenerationDraft, VideoRegenerationPromptOption, WorkflowModuleRecord } from "../CanvasNode";
 
 type VideoRegenerationDialogsProps = {
@@ -21,6 +21,8 @@ type VideoRegenerationDialogsProps = {
   videoRegenerationUsesSharedPrimarySteps: boolean;
   h3LoraOptions: string[];
   h3DiffusionModelOptions: string[];
+  h3SamplerOptions: string[];
+  h3SchedulerOptions: string[];
   colab?: ColabNodeContext;
   saveVideoRegenerationSettings: (asNew?: boolean) => void;
   presetCollection: VideoRegenerationPresetCollection;
@@ -47,6 +49,8 @@ export function VideoRegenerationDialogs({
   videoRegenerationUsesSharedPrimarySteps,
   h3LoraOptions,
   h3DiffusionModelOptions,
+  h3SamplerOptions,
+  h3SchedulerOptions,
   colab,
   saveVideoRegenerationSettings,
   selectedVideoRegenerationPrompt,
@@ -61,7 +65,6 @@ export function VideoRegenerationDialogs({
   deletePreset,
   movePreset,
 }: VideoRegenerationDialogsProps) {
-  const [secondaryExpanded, setSecondaryExpanded] = useState(false);
   const [markdownPreview, setMarkdownPreview] = useState({ prompt: false, information: true });
   const [informationHidden, setInformationHidden] = useState(false);
   const [clipboardStatus, setClipboardStatus] = useState("");
@@ -116,7 +119,6 @@ export function VideoRegenerationDialogs({
       if (session === clipboardSession.current) setClipboardStatus("复制失败，请选择文本后按 Ctrl+C 复制");
     }
   };
-  useEffect(() => { setSecondaryExpanded(false); }, [videoRegenerationDraft?.previewId]);
   const dialogOpen = videoRegenerationDraft !== null;
   useEffect(() => {
     if (!dialogOpen) return;
@@ -146,8 +148,7 @@ export function VideoRegenerationDialogs({
   const catalogModel = h3DiffusionModelOptions.find((model) => sameH3DiffusionModelName(model, selectedModel));
   const selectedPrimaryLora = videoRegenerationDraft?.loraName ?? "";
   const catalogPrimaryLora = h3LoraOptions.find((name) => sameH3LoraName(name, selectedPrimaryLora));
-  const selectedSecondaryLora = videoRegenerationDraft?.secondaryLoraName ?? "";
-  const catalogSecondaryLora = h3LoraOptions.find((name) => sameH3LoraName(name, selectedSecondaryLora));
+  const localDefaultSampler = videoRegenerationWorkflowModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER;
   return (
     <>
       {videoRegenerationDraft && createPortal(
@@ -436,14 +437,21 @@ export function VideoRegenerationDialogs({
                   }))}
                 />
               </label>}
-              <ColabRegenerationSamplerField
-                colabProfile={colabProfile}
-                colab={colab}
-                value={videoRegenerationDraft.colabSampler}
+              <VideoRegenerationSamplingFields
+                samplerValue={colabProfile ? videoRegenerationDraft.colabSampler : videoRegenerationDraft.samplerName}
+                schedulerValue={colabProfile ? videoRegenerationDraft.colabScheduler : videoRegenerationDraft.scheduler}
+                samplerOptions={colabProfile ? colab?.samplerOptions : h3SamplerOptions}
+                schedulerOptions={colabProfile ? colab?.schedulerOptions : h3SchedulerOptions}
+                defaultSampler={colabProfile ? H3_DEFAULT_SAMPLER : localDefaultSampler}
+                ariaPrefix={colabProfile ? "Colab " : ""}
                 Select={SettingsSelect}
-                onChange={(colabSampler) => setVideoRegenerationDraft((current) => current && ({
+                onSamplerChange={(nextSampler) => setVideoRegenerationDraft((current) => current && ({
                   ...current,
-                  colabSampler,
+                  ...(current.colabProfile ? { colabSampler: nextSampler } : { samplerName: nextSampler }),
+                }))}
+                onSchedulerChange={(nextScheduler) => setVideoRegenerationDraft((current) => current && ({
+                  ...current,
+                  ...(current.colabProfile ? { colabScheduler: nextScheduler } : { scheduler: nextScheduler }),
                 }))}
               />
               <label className="video-regeneration-row-start">
@@ -490,68 +498,6 @@ export function VideoRegenerationDialogs({
               </label>
                 </div>
               </section>
-              {!colabProfile && <section className="video-regeneration-group" aria-label="2采参数">
-                <header className="video-regeneration-group-header video-regeneration-secondary-header">
-                  <h3>2采参数</h3>
-                  <button type="button" className="video-regeneration-group-toggle" aria-expanded={secondaryExpanded}
-                    aria-controls="video-regeneration-secondary-fields" aria-label={secondaryExpanded ? "收起2采参数" : "展开2采参数"}
-                    onClick={() => setSecondaryExpanded((expanded) => !expanded)}>
-                    {secondaryExpanded ? "收起" : "展开"}{secondaryExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  </button>
-                  {!secondaryExpanded && <p className="video-regeneration-secondary-summary" title={videoRegenerationDraft.secondaryLoraBypassed ? "不使用 LoRA" : selectedSecondaryLora}>
-                    {videoRegenerationDraft.secondaryLoraBypassed ? "不使用 LoRA" : h3LoraDisplayName(selectedSecondaryLora)}
-                    {` · ${videoRegenerationDraft.secondaryResolutionMegapixels} MP · ${videoRegenerationDraft.secondarySchedulerSteps} 步`}
-                  </p>}
-                  {secondaryExpanded && <>
-              <div className="video-regeneration-header-lora">
-                <SettingsSelect
-                  title={selectedSecondaryLora || "不使用 LoRA"}
-                  value={videoRegenerationDraft.secondaryLoraBypassed ? "" : catalogSecondaryLora ?? selectedSecondaryLora}
-                  ariaLabel="重新生成2采 LoRA"
-                  options={[
-                    { value: "", label: "不使用 LoRA" },
-                    ...(selectedSecondaryLora && !catalogSecondaryLora ? [{
-                      value: selectedSecondaryLora,
-                      label: `${h3LoraDisplayName(selectedSecondaryLora)}（当前目录未找到）`,
-                    }] : []),
-                    ...h3LoraOptions.map((name) => ({ value: name, label: h3LoraDisplayName(name), title: name })),
-                  ]}
-                  onChange={(name) => setVideoRegenerationDraft((current) => current && ({
-                    ...current, secondaryLoraName: name || current.secondaryLoraName, secondaryLoraBypassed: !name,
-                  }))}
-                />
-              </div>
-<label className="video-regeneration-header-strength" aria-label="2采 LoRA 权重">
-                <span>权重</span>
-                <ModelParameterNumberInput
-                  regenerationField="secondaryLoraStrength"
-                  {...VIDEO_REGENERATION_NUMBER_CONFIG.secondaryLoraStrength}
-                  value={videoRegenerationDraft.secondaryLoraStrength}
-                  onChange={(value) => setVideoRegenerationDraft((current) => current && ({ ...current, secondaryLoraStrength: value }))}
-                />
-              </label>
-                  </>}
-                </header>
-                {secondaryExpanded && <div id="video-regeneration-secondary-fields" className="video-regeneration-fields video-regeneration-group-fields video-regeneration-sampling-fields">
-              {([
-                ["secondaryResolutionMegapixels", "分辨率（MP）"],
-                ["secondarySchedulerSteps", "采样步数"],
-                ["secondaryBrightness", "亮度"],
-                ["secondaryContrast", "对比度"],
-                ["secondarySaturation", "饱和度"],
-              ] as const).map(([field, label]) => (
-                <label key={field} className={field === "secondaryBrightness" ? "video-regeneration-row-start" : undefined}>
-                  {label}
-                  <ModelParameterNumberInput
-                    regenerationField={field}
-                    {...VIDEO_REGENERATION_NUMBER_CONFIG[field]}
-                    value={videoRegenerationDraft[field]}
-                    onChange={(value) => setVideoRegenerationDraft((current) => current && ({ ...current, [field]: value }))}
-                  />
-                </label>
-              ))}
-                </div>}
-              </section>}
               <section className="video-regeneration-group video-regeneration-shared-group" aria-label="共用设置">
                 <h3>共用设置</h3>
                 <div className="video-regeneration-fields video-regeneration-group-fields">
@@ -578,7 +524,7 @@ export function VideoRegenerationDialogs({
                 renderStrengthInput={(props) => <ModelParameterNumberInput {...props} min={0} max={10} step={0.01} />}
                 slots={videoRegenerationDraft.styleLoras}
                 options={h3LoraOptions}
-                hasSecondStage={!colabProfile && Boolean(videoRegenerationWorkflowModule?.adapter.bindings.livePreviewNodeId)}
+                hasSecondStage={false}
                 onChange={(styleLoras) => setVideoRegenerationDraft((current) => current && ({ ...current, styleLoras }))}
               />
             </div>

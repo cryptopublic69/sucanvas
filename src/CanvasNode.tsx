@@ -55,15 +55,20 @@ import {
   COLAB_PROFILE_MODELS,
   ColabLockedModelField,
   ColabLockedWorkflowField,
-  ColabSamplerRow,
-  ColabSnapshotMetaItem,
   ColabVideoChannelBadge,
+  H3_DEFAULT_SAMPLER,
+  VideoSamplerSchedulerRow,
+  VideoSamplingSnapshotMeta,
   buildColabChannelSwitchPatch,
   buildLocalChannelRestorePatch,
   colabGeneratedVideoWorkflowLabel,
   colabPresetNodePatch,
   colabSamplerFromContent,
   colabSamplerFromValue,
+  colabSchedulerFromContent,
+  colabSchedulerFromValue,
+  h3SamplerFromContent,
+  h3SchedulerFromContent,
   type ColabNodeContext,
   type ColabProfileId,
   type ColabVideoPresetSettings,
@@ -825,7 +830,10 @@ interface GenerationSnapshot {
   workflowModuleId: string;
   workflowModuleRevision: string;
   channel?: VideoExecutionChannel;
+  samplerName?: string;
+  scheduler?: string;
   colabSampler?: string;
+  colabScheduler?: string;
   externalProvider?: ExternalVideoProviderId;
   externalProviderLabel?: string;
   externalModelId?: string;
@@ -894,7 +902,10 @@ interface VideoRegenerationPromptOption {
 
 interface VideoRegenerationDraft {
   colabProfile?: ColabProfileId;
+  samplerName?: string;
+  scheduler?: string;
   colabSampler?: string;
+  colabScheduler?: string;
   loraName: string;
   loraBypassed: boolean;
   secondaryResolutionMegapixels: number;
@@ -1117,6 +1128,7 @@ type WorkflowModuleDefaultMap = Partial<Record<string, string>>;
 
 interface WorkflowModuleDefaults extends H3ModelParameters {
   diffusionModelName: string;
+  samplerName?: string | null;
   loraName: string;
   loraStrength: number;
 }
@@ -1751,6 +1763,8 @@ interface CanvasNodeData extends Record<string, unknown> {
   videoRegenerationPresets: VideoRegenerationPresetCollection;
   h3LoraOptions: string[];
   h3DiffusionModelOptions: string[];
+  h3SamplerOptions: string[];
+  h3SchedulerOptions: string[];
   colab?: ColabNodeContext;
   externalProviders?: ExternalProvidersNodeContext;
   workflowPackages: Record<string, PackageDescription>;
@@ -3066,8 +3080,17 @@ function generationSnapshotFromContent(content: JsonObject): GenerationSnapshot 
       : isExternalVideoChannel(snapshot.channel)
         ? snapshot.channel
         : "local",
+    ...(typeof snapshot.samplerName === "string" && snapshot.samplerName.trim()
+      ? { samplerName: snapshot.samplerName.trim() }
+      : {}),
+    ...(typeof snapshot.scheduler === "string" && snapshot.scheduler.trim()
+      ? { scheduler: snapshot.scheduler.trim() }
+      : {}),
     ...(typeof snapshot.colabSampler === "string" && snapshot.colabSampler.trim()
       ? { colabSampler: snapshot.colabSampler.trim() }
+      : {}),
+    ...(typeof snapshot.colabScheduler === "string" && snapshot.colabScheduler.trim()
+      ? { colabScheduler: snapshot.colabScheduler.trim() }
       : {}),
     ...(isExternalVideoChannel(snapshot.externalProvider) ? {
       externalProvider: snapshot.externalProvider,
@@ -3882,7 +3905,7 @@ function VideoGenerationDefaultsEditor({
           />
         </label>
       </div>
-      <div className="video-resolution-pair" aria-label="默认1采和2采分辨率">
+      <div className="video-resolution-pair" aria-label="默认1采分辨率">
         <div className="video-resolution-column">
           <label className="video-resolution-inline">
             <span>1采大小</span>
@@ -3921,21 +3944,6 @@ function VideoGenerationDefaultsEditor({
             </label>
           )}
         </div>
-        <label className="video-resolution-inline">
-          <span>2采大小</span>
-          <input
-            className="video-parameter-range"
-            type="range"
-            style={{ "--video-range-progress": `${((value.generationSecondaryResolution - 0.2) / 1.8) * 100}%` } as CSSProperties}
-            min="0.2"
-            max="2.0"
-            step="0.1"
-            value={value.generationSecondaryResolution}
-            onChange={(event) => onChange({ generationSecondaryResolution: Number(event.currentTarget.value) })}
-            aria-label="默认2采大小分辨率"
-          />
-          <output>{value.generationSecondaryResolution.toFixed(1)} MP</output>
-        </label>
       </div>
       </section>
       <section className="video-defaults-card video-defaults-sampling-card is-primary">
@@ -3950,22 +3958,6 @@ function VideoGenerationDefaultsEditor({
         steps={value.generationPrimaryVideoSteps}
         stepsLabel="视频步数"
         h3LoraOptions={h3LoraOptions}
-        onChange={onChange}
-      />
-      </section>
-      <section className="video-defaults-card video-defaults-sampling-card is-secondary">
-        <header>
-          <div><strong>2采参数</strong></div>
-        </header>
-      <VideoGenerationLoraDefaultsFields
-        label="LoRA 模型"
-        loraName={value.generationSecondaryLoraName}
-        loraStrength={value.generationSecondaryLoraStrength}
-        loraBypassed={value.generationSecondaryLoraBypassed}
-        steps={value.generationSecondarySchedulerSteps}
-        stepsLabel="调度步数"
-        h3LoraOptions={h3LoraOptions}
-        secondary
         onChange={onChange}
       />
       </section>
@@ -4823,6 +4815,8 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     videoRegenerationPresets,
     h3LoraOptions,
     h3DiffusionModelOptions,
+    h3SamplerOptions,
+    h3SchedulerOptions,
     colab,
     externalProviders,
     workflowPackages,
@@ -4913,7 +4907,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const [aspectRatioMenuOpen, setAspectRatioMenuOpen] = useState(false);
   const [workflowModuleMenuOpen, setWorkflowModuleMenuOpen] = useState(false);
   const [loraMenuOpen, setLoraMenuOpen] = useState(false);
-  const [secondaryLoraMenuOpen, setSecondaryLoraMenuOpen] = useState(false);
   const [promptVersionMenuOpen, setPromptVersionMenuOpen] = useState(false);
   const [contentTypeMenuOpen, setContentTypeMenuOpen] = useState(false);
   const [editingPromptVersionTitleId, setEditingPromptVersionTitleId] = useState<string | null>(null);
@@ -5007,7 +5000,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const aspectRatioControlRef = useRef<HTMLDivElement>(null);
   const workflowModuleControlRef = useRef<HTMLDivElement>(null);
   const loraControlRef = useRef<HTMLDivElement>(null);
-  const secondaryLoraControlRef = useRef<HTMLDivElement>(null);
   const promptVersionControlRef = useRef<HTMLDivElement>(null);
   const contentTypeControlRef = useRef<HTMLDivElement>(null);
   const textInformationRef = useRef<HTMLDivElement>(null);
@@ -5038,7 +5030,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   useDropdownWheel(workflowModuleControlRef, workflowModuleMenuOpen, ".video-workflow-module-menu");
   useDropdownWheel(aspectRatioControlRef, aspectRatioMenuOpen, ".video-aspect-ratio-menu");
   useDropdownWheel(loraControlRef, loraMenuOpen, ".video-lora-select-menu");
-  useDropdownWheel(secondaryLoraControlRef, secondaryLoraMenuOpen, ".video-lora-select-menu");
   const isText = record.kind === "text";
   const isContentIterationNode = isText && isContentIterationContent(record.content);
   const contentNodeType = contentNodeTypeFromContent(record.content);
@@ -5237,9 +5228,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const selectedDiffusionModelOption = activeH3DiffusionModelOptions.find(
     (model) => sameH3DiffusionModelName(model, nodeDiffusionModelOverride),
   );
-  const styleLoraSecondaryTargetLabel = Boolean(selectedNodeWorkflowModule?.adapter.bindings.livePreviewNodeId)
-    ? "二段"
-    : "2采";
   const selectedImageWorkflowModule = allAvailableImageWorkflowModules.find(
     (module) => module.id === configuredWorkflowModuleId,
   ) ?? null;
@@ -5408,12 +5396,14 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const h3SecondaryLoraName = h3SecondaryLoraNameFromContent(record.content);
   const h3SecondaryLoraStrength = h3SecondaryLoraStrengthFromContent(record.content);
   const h3SecondaryLoraBypassed = h3SecondaryLoraBypassedFromContent(record.content);
-  const availableH3SecondaryLoraName = activeH3LoraOptions.find(
-    (lora) => sameH3LoraName(lora, h3SecondaryLoraName),
-  );
   const styleLoras = h3StyleLorasFromContent(record.content);
   const sharedPrimarySteps = Boolean(selectedNodeWorkflowModule
     && !selectedNodeWorkflowModule.bindings.primaryAudioStepsInputName.trim());
+  const localSamplerDefault = selectedNodeWorkflowModule?.defaults.samplerName?.trim() || H3_DEFAULT_SAMPLER;
+  const localSamplerName = h3SamplerFromContent(record.content, localSamplerDefault);
+  const localScheduler = h3SchedulerFromContent(record.content);
+  const colabSampler = colabSamplerFromContent(record.content);
+  const colabScheduler = colabSchedulerFromContent(record.content);
   const currentPresetSettings = {
     secondaryResolutionMegapixels: secondaryVideoResolution,
     secondarySchedulerSteps,
@@ -5442,7 +5432,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
       || (activeColabProfile ? COLAB_PROFILE_MODELS[activeColabProfile] : nodeDiffusionModelName))
     : nodeDiffusionModelName;
   const effectiveSharedPrimarySteps = isColabChannel ? true : sharedPrimarySteps;
-  const colabSampler = colabSamplerFromContent(record.content);
   const matchedVideoPreset = isVideoGeneration ? matchingVideoRegenerationPreset({
     ...activePresetCollection,
     presets: activePresetCollection.presets.map((preset) => ({
@@ -5457,6 +5446,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
           ? {
             primaryUpscaleFactor: 1.0,
             colabSampler: colabSamplerFromValue((preset.settings as ColabVideoPresetSettings).colabSampler),
+            colabScheduler: colabSchedulerFromValue((preset.settings as ColabVideoPresetSettings).colabScheduler),
           }
           : {}),
       },
@@ -5468,12 +5458,16 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     ...(isColabChannel ? {
       primaryUpscaleFactor: 1.0,
       colabSampler,
+      colabScheduler,
       styleLoras: currentPresetSettings.styleLoras.map((slot) => ({
         ...slot,
         applyToSecondary: false,
         applyToSecondPass: false,
       })),
-    } : {}),
+    } : {
+      samplerName: localSamplerName,
+      scheduler: localScheduler,
+    }),
   }) : undefined;
   const selectableH3Loras = activeH3LoraOptions;
   const switchVideoChannel = (nextChannel: VideoExecutionChannel) => {
@@ -5483,6 +5477,8 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
         content: buildColabChannelSwitchPatch(record.content, colab, {
           primaryVideoResolution,
           primaryVideoSteps,
+          samplerName: localSamplerName,
+          scheduler: localScheduler,
           h3LoraName,
           h3LoraStrength,
           h3LoraBypassed,
@@ -6079,18 +6075,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
     return () => document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
   }, [loraMenuOpen]);
-
-  useEffect(() => {
-    if (!secondaryLoraMenuOpen) return;
-    const closeOnOutsidePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof globalThis.Node && secondaryLoraControlRef.current?.contains(target)) return;
-      setSecondaryLoraMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOnOutsidePointerDown, true);
-    return () => document.removeEventListener("pointerdown", closeOnOutsidePointerDown, true);
-  }, [secondaryLoraMenuOpen]);
-
 
   useEffect(() => {
     if (!promptVersionMenuOpen) return;
@@ -8734,7 +8718,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                             <span>参数预设</span>
                             <strong>{generatedVideoSnapshot.presetName ?? "未记录"}</strong>
                           </div>
-                          <ColabSnapshotMetaItem snapshot={generatedVideoSnapshot} />
+                          <VideoSamplingSnapshotMeta snapshot={generatedVideoSnapshot} />
                         </>
                       ) : (
                         <>
@@ -9322,7 +9306,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                 onClick={() => {
                   setAspectRatioMenuOpen(false);
                   setLoraMenuOpen(false);
-                  setSecondaryLoraMenuOpen(false);
                   setWorkflowModuleMenuOpen((open) => !open);
                 }}
                 onPointerDown={(event) => event.stopPropagation()}
@@ -9458,7 +9441,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               onClick={(event) => {
                 event.stopPropagation();
                 setLoraMenuOpen(false);
-                setSecondaryLoraMenuOpen(false);
                 onChange(id, { content: { ...record.content, videoDetailsExpanded: !videoDetailsExpanded } });
               }}>
               {videoDetailsExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
@@ -9503,7 +9485,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                   : "1采 LoRA 未选择")}
                 onClick={() => {
                   setAspectRatioMenuOpen(false);
-                  setSecondaryLoraMenuOpen(false);
                   setLoraMenuOpen((open) => !open);
                 }}
                 onPointerDown={(event) => event.stopPropagation()}
@@ -9615,175 +9596,34 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
             </label>
           </div>
               </div>
-              {isColabChannel && (
-                <ColabSamplerRow
-                  colab={colab}
-                  value={colabSampler}
-                  Select={SettingsSelect}
-                  onChange={(nextValue) => onChange(id, {
-                    content: {
-                      ...record.content,
-                      generationColabSampler: nextValue,
-                      ...(activeTaskCount === 0 ? { status: "idle", validationMessage: "" } : {}),
-                    },
-                  })}
-                />
-              )}
-              {!isColabChannel && <div className="video-sampling-row" role="group" aria-label="2采尺寸和 LoRA">
-            <label className="video-resolution-inline">
-              <span>2采</span>
-              <input
-                className="video-parameter-range"
-                type="range"
-                min="0.2"
-                max="2.0"
-                step="0.1"
-                value={secondaryVideoResolution}
-                onChange={(event) => onChange(id, {
+              <VideoSamplerSchedulerRow
+                isColab={isColabChannel}
+                ariaPrefix={isColabChannel ? "Colab " : ""}
+                samplerValue={isColabChannel ? colabSampler : localSamplerName}
+                schedulerValue={isColabChannel ? colabScheduler : localScheduler}
+                samplerOptions={isColabChannel ? colab?.samplerOptions : h3SamplerOptions}
+                schedulerOptions={isColabChannel ? colab?.schedulerOptions : h3SchedulerOptions}
+                defaultSampler={isColabChannel ? H3_DEFAULT_SAMPLER : localSamplerDefault}
+                Select={SettingsSelect}
+                onSamplerChange={(nextValue) => onChange(id, {
                   content: {
                     ...record.content,
-                    generationSecondaryResolution: Number(event.currentTarget.value),
-                    status: "idle",
-                    validationMessage: "",
+                    ...(isColabChannel
+                      ? { generationColabSampler: nextValue }
+                      : { generationSamplerName: nextValue }),
+                    ...(activeTaskCount === 0 ? { status: "idle", validationMessage: "" } : {}),
                   },
                 })}
-                onPointerDown={(event) => event.stopPropagation()}
-                aria-label="2采分辨率"
+                onSchedulerChange={(nextValue) => onChange(id, {
+                  content: {
+                    ...record.content,
+                    ...(isColabChannel
+                      ? { generationColabScheduler: nextValue }
+                      : { generationScheduler: nextValue }),
+                    ...(activeTaskCount === 0 ? { status: "idle", validationMessage: "" } : {}),
+                  },
+                })}
               />
-              <output>{secondaryVideoResolution.toFixed(1)} MP</output>
-            </label>
-          <div className={`video-lora-control is-secondary ${h3SecondaryLoraBypassed ? "is-bypassed" : ""} ${secondaryLoraMenuOpen ? "is-menu-open" : ""}`}>
-            <span>LoRA</span>
-            <div ref={secondaryLoraControlRef} className={`video-lora-select ${secondaryLoraMenuOpen ? "nowheel" : ""}`}>
-              <button
-                type="button"
-                className="nodrag video-lora-select-toggle"
-                disabled={!selectableH3Loras.length}
-                aria-label="2采 LoRA"
-                aria-haspopup="menu"
-                aria-expanded={secondaryLoraMenuOpen}
-                title={availableH3SecondaryLoraName ?? (h3SecondaryLoraName
-                  ? "所选2采 LoRA 已不在 MinimaxH3 目录中"
-                  : "2采 LoRA 未设置")}
-                onClick={() => {
-                  setAspectRatioMenuOpen(false);
-                  setLoraMenuOpen(false);
-                  setSecondaryLoraMenuOpen((open) => !open);
-                }}
-                onPointerDown={(event) => event.stopPropagation()}
-              >
-                <span>{h3SecondaryLoraBypassed
-                  ? "不使用 LoRA"
-                  : availableH3SecondaryLoraName
-                    ? h3LoraDisplayName(availableH3SecondaryLoraName)
-                    : h3SecondaryLoraName ? "未找到 LoRA" : "未选择 LoRA"}</span>
-                <span className="video-lora-select-arrow" aria-hidden="true">▾</span>
-              </button>
-              {secondaryLoraMenuOpen && (
-                <div
-                  className="video-lora-select-menu nowheel"
-                  role="menu"
-                  aria-label="MiniMax H3 2采 LoRA"
-                >
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={h3SecondaryLoraBypassed}
-                    className={h3SecondaryLoraBypassed ? "is-active" : ""}
-                    onClick={() => {
-                      onH3LoraPreferenceChange({ secondaryLoraName: "", secondaryLoraBypassed: true });
-                      onChange(id, {
-                        content: {
-                          ...record.content,
-                          generationSecondaryLoraName: "",
-                          generationSecondaryLoraBypassed: true,
-                          status: "idle",
-                          validationMessage: "",
-                        },
-                      });
-                      setSecondaryLoraMenuOpen(false);
-                    }}
-                  >
-                    不使用 LoRA
-                  </button>
-                  {selectableH3Loras.map((lora) => (
-                    <button
-                      key={lora}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={!h3SecondaryLoraBypassed && sameH3LoraName(h3SecondaryLoraName, lora)}
-                      className={!h3SecondaryLoraBypassed && sameH3LoraName(h3SecondaryLoraName, lora) ? "is-active" : ""}
-                      title={lora}
-                      onClick={() => {
-                        onH3LoraPreferenceChange({
-                          secondaryLoraName: lora,
-                          secondaryLoraStrength: h3SecondaryLoraStrength,
-                          secondaryLoraBypassed: false,
-                        });
-                        onChange(id, {
-                          content: {
-                            ...record.content,
-                            generationSecondaryLoraName: lora,
-                            generationSecondaryLoraStrength: h3SecondaryLoraStrength,
-                            generationSecondaryLoraBypassed: false,
-                            status: "idle",
-                            validationMessage: "",
-                          },
-                        });
-                        setSecondaryLoraMenuOpen(false);
-                      }}
-                    >
-                      {h3LoraDisplayName(lora)}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-            <label className="video-lora-strength is-plain-value" title="2采 LoRA 权重">
-              <CompactDecimalInput
-                value={h3SecondaryLoraStrength}
-                min={0}
-                max={10}
-                disabled={h3SecondaryLoraBypassed}
-                displayDecimals={2}
-                ariaLabel="手动输入2采 LoRA 权重"
-                onChange={(secondaryLoraStrength) => {
-                  onH3LoraPreferenceChange({ secondaryLoraStrength });
-                  onChange(id, {
-                    content: {
-                      ...record.content,
-                      generationSecondaryLoraStrength: secondaryLoraStrength,
-                      status: "idle",
-                      validationMessage: "",
-                    },
-                  });
-                }}
-              />
-            </label>
-            <label
-              className="nodrag nowheel video-lora-steps"
-              title="2采基本调度 Steps"
-              onPointerDown={(event) => event.stopPropagation()}
-            >
-              <span>S</span>
-              <CompactIntegerInput
-                value={secondarySchedulerSteps}
-                min={1}
-                ariaLabel="2采基本调度 Steps"
-                onChange={(value) => {
-                  onChange(id, {
-                    content: {
-                      ...record.content,
-                      generationSecondarySchedulerSteps: value,
-                      status: "idle",
-                      validationMessage: "",
-                    },
-                  });
-                }}
-              />
-            </label>
-          </div>
-              </div>}
               {supportsPrimaryUpscaleFactor && (
                 <label
                   className="nodrag nowheel video-primary-upscale-control"
@@ -9816,7 +9656,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                   <output>{primaryUpscaleFactor.toFixed(1)}×</output>
                 </label>
               )}
-          <StyleLoraEditor slots={styleLoras} options={selectableH3Loras} hasSecondStage={!isColabChannel && styleLoraSecondaryTargetLabel === "二段"}
+          <StyleLoraEditor slots={styleLoras} options={selectableH3Loras} hasSecondStage={false}
             onChange={(slots) => {
               onH3LoraPreferenceChange({ styleLoras: slots });
               onChange(id, { content: { ...record.content, generationStyleLoras: slots, status: "idle", validationMessage: "" } });
@@ -9867,7 +9707,6 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                 aria-expanded={aspectRatioMenuOpen}
                 onClick={() => {
                   setLoraMenuOpen(false);
-                  setSecondaryLoraMenuOpen(false);
                   setAspectRatioMenuOpen((open) => !open);
                 }}
                 onPointerDown={(event) => event.stopPropagation()}

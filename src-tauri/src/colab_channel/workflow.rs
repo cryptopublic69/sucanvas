@@ -4,7 +4,10 @@ use serde_json::{json, Value};
 
 use crate::{
     commands::collect_image_files,
-    models::{ComfySubmitInput, H3StyleLora},
+    models::{
+        normalize_h3_sampler, normalize_h3_scheduler, ComfySubmitInput, H3StyleLora,
+        H3_DEFAULT_SAMPLER, H3_DEFAULT_SCHEDULER, H3_FALLBACK_SAMPLERS, H3_FALLBACK_SCHEDULERS,
+    },
     workflow_modules::{
         WorkflowAdapter, WorkflowBindings, WorkflowInputContract, H3_MULTI_REFERENCE_ADAPTER,
         WORKFLOW_ENGINE_API_VERSION, WORKFLOW_PACKAGE_SCHEMA_VERSION,
@@ -22,19 +25,10 @@ pub const COLAB_ALLOWED_LORAS: [&str; 2] = [
     "MinimaxH3/pika_h3_flex_fl2va_comfy_bf16.safetensors",
     "MinimaxH3/MysticXXX_MMH3-V1.safetensors",
 ];
-pub const COLAB_DEFAULT_SAMPLER: &str = "euler";
-pub const COLAB_FALLBACK_SAMPLERS: &[&str] = &[
-    "euler",
-    "lcm",
-    "euler_ancestral",
-    "heun",
-    "dpmpp_2m",
-    "dpmpp_2m_sde",
-    "dpmpp_3m_sde",
-    "res_multistep",
-    "uni_pc",
-    "ddim",
-];
+pub const COLAB_DEFAULT_SAMPLER: &str = H3_DEFAULT_SAMPLER;
+pub const COLAB_FALLBACK_SAMPLERS: &[&str] = H3_FALLBACK_SAMPLERS;
+pub const COLAB_DEFAULT_SCHEDULER: &str = H3_DEFAULT_SCHEDULER;
+pub const COLAB_FALLBACK_SCHEDULERS: &[&str] = H3_FALLBACK_SCHEDULERS;
 pub const COLAB_FLA_V3_WORKFLOW_JSON: &str =
     include_str!("../../../workflows/MiniMax+H3+Fla全能参考V3.json");
 
@@ -82,18 +76,12 @@ pub fn is_allowed_colab_lora(name: &str) -> bool {
 
 /// Validates and defaults the per-node Colab `KSamplerSelect` choice (`euler` when omitted).
 pub fn normalize_colab_sampler(value: Option<&str>) -> Result<String, String> {
-    let trimmed = value.map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
-        return Ok(COLAB_DEFAULT_SAMPLER.to_owned());
-    }
-    if trimmed.len() > 128
-        || !trimmed
-            .chars()
-            .all(|ch| !ch.is_control() && !ch.is_whitespace())
-    {
-        return Err("Colab 采样器名称无效".to_owned());
-    }
-    Ok(trimmed.to_owned())
+    normalize_h3_sampler(value).map_err(|_| "Colab 采样器名称无效".to_owned())
+}
+
+/// Validates and defaults the per-node Colab `BasicScheduler` choice (`beta` when omitted).
+pub fn normalize_colab_scheduler(value: Option<&str>) -> Result<String, String> {
+    normalize_h3_scheduler(value).map_err(|_| "Colab 基本调度器名称无效".to_owned())
 }
 
 /// Locked bindings for the bundled Colab `MiniMax+H3+Fla全能参考V3.json` workflow.
@@ -213,10 +201,10 @@ fn validate_colab_lora_allowlist(
     Ok(())
 }
 
-/// Validates and locks a Colab submission's workflow, base model, LoRA allowlist, sampler, and 1采-only constraints.
+/// Validates and locks a Colab submission's workflow, base model, LoRA allowlist, sampler, scheduler, and 1采-only constraints.
 pub(crate) fn prepare_colab_submission_input(
     input: &mut ComfySubmitInput,
-) -> Result<(WorkflowAdapter, Value, Option<String>), String> {
+) -> Result<(WorkflowAdapter, Value, Option<String>, Option<String>), String> {
     if input.secondary_sampling_enabled
         || input.secondary_source.is_some()
         || input
@@ -230,6 +218,9 @@ pub(crate) fn prepare_colab_submission_input(
         "未识别有效的 Colab 档位（请检查自动识别或手动选择 DaSiWa V5xs / Cobijada）".to_owned()
     })?;
     let sampler_name = normalize_colab_sampler(input.colab_sampler.as_deref())?;
+    let scheduler_name = normalize_colab_scheduler(input.colab_scheduler.as_deref())?;
+    input.colab_sampler = Some(sampler_name.clone());
+    input.colab_scheduler = Some(scheduler_name.clone());
     let lora_name = input.lora_name.trim().to_owned();
     let lora_bypassed = lora_name.is_empty() || input.lora_bypassed;
     let style_lora_name = input.style_lora_name.as_deref().unwrap_or("").trim().to_owned();
@@ -247,7 +238,12 @@ pub(crate) fn prepare_colab_submission_input(
     input.secondary_lora_bypassed = Some(true);
     let workflow: Value = serde_json::from_str(COLAB_FLA_V3_WORKFLOW_JSON)
         .map_err(|error| format!("解析内置 Colab 工作流失败：{error}"))?;
-    Ok((colab_fla_reference_v3_adapter(), workflow, Some(sampler_name)))
+    Ok((
+        colab_fla_reference_v3_adapter(),
+        workflow,
+        Some(sampler_name),
+        Some(scheduler_name),
+    ))
 }
 
 fn bypass_workflow_node(
@@ -739,8 +735,8 @@ mod tests {
     }
 
     #[test]
-    fn colab_sampler_defaults_to_euler_validates_and_patches_node_123() {
-        let make_input = |sampler: Value| -> ComfySubmitInput {
+    fn colab_sampler_and_scheduler_default_validate_and_patch_nodes_123_and_124() {
+        let make_input = |sampler: Value, scheduler: Value| -> ComfySubmitInput {
             serde_json::from_value(json!({
                 "serverUrl": "https://canvas.example/api/comfy-colab",
                 "workflowPath": "",
@@ -756,14 +752,16 @@ mod tests {
                 "colabMode": true,
                 "colabProfile": "dasiwa",
                 "colabSampler": sampler,
+                "colabScheduler": scheduler,
             }))
             .unwrap()
         };
 
-        let mut default_input = make_input(Value::Null);
-        let (adapter, mut default_wf, default_sampler) =
+        let mut default_input = make_input(Value::Null, Value::Null);
+        let (adapter, mut default_wf, default_sampler, default_scheduler) =
             prepare_colab_submission_input(&mut default_input).unwrap();
         assert_eq!(default_sampler.as_deref(), Some("euler"));
+        assert_eq!(default_scheduler.as_deref(), Some("beta"));
         assert_eq!(adapter.bindings.sampler_select_node_ids, vec!["123".to_owned()]);
         crate::commands::configure_h3_sampler(
             &mut default_wf,
@@ -771,24 +769,48 @@ mod tests {
             &adapter.bindings,
         )
         .unwrap();
-        assert_eq!(default_wf["123"]["inputs"]["sampler_name"], json!("euler"));
-
-        let mut lcm_input = make_input(json!("lcm"));
-        let (lcm_adapter, mut lcm_wf, lcm_sampler) =
-            prepare_colab_submission_input(&mut lcm_input).unwrap();
-        assert_eq!(lcm_sampler.as_deref(), Some("lcm"));
-        crate::commands::configure_h3_sampler(
-            &mut lcm_wf,
-            lcm_sampler.as_deref(),
-            &lcm_adapter.bindings,
+        crate::commands::configure_h3_scheduler(
+            &mut default_wf,
+            default_scheduler.as_deref(),
+            &adapter.bindings,
         )
         .unwrap();
-        assert_eq!(lcm_wf["123"]["inputs"]["sampler_name"], json!("lcm"));
+        assert_eq!(default_wf["123"]["inputs"]["sampler_name"], json!("euler"));
+        assert_eq!(default_wf["124"]["inputs"]["scheduler"], json!("beta"));
 
-        let mut invalid_space = make_input(json!("euler bad"));
+        let mut custom_input = make_input(json!("lcm"), json!("FlowMatchEulerDiscreteScheduler"));
+        let (custom_adapter, mut custom_wf, custom_sampler, custom_scheduler) =
+            prepare_colab_submission_input(&mut custom_input).unwrap();
+        assert_eq!(custom_sampler.as_deref(), Some("lcm"));
+        assert_eq!(
+            custom_scheduler.as_deref(),
+            Some("FlowMatchEulerDiscreteScheduler")
+        );
+        crate::commands::configure_h3_sampler(
+            &mut custom_wf,
+            custom_sampler.as_deref(),
+            &custom_adapter.bindings,
+        )
+        .unwrap();
+        crate::commands::configure_h3_scheduler(
+            &mut custom_wf,
+            custom_scheduler.as_deref(),
+            &custom_adapter.bindings,
+        )
+        .unwrap();
+        assert_eq!(custom_wf["123"]["inputs"]["sampler_name"], json!("lcm"));
+        assert_eq!(
+            custom_wf["124"]["inputs"]["scheduler"],
+            json!("FlowMatchEulerDiscreteScheduler")
+        );
+
+        let mut invalid_space = make_input(json!("euler bad"), Value::Null);
         assert!(prepare_colab_submission_input(&mut invalid_space).is_err());
 
-        let mut invalid_long = make_input(json!("a".repeat(129)));
+        let mut invalid_sched_space = make_input(Value::Null, json!("beta bad"));
+        assert!(prepare_colab_submission_input(&mut invalid_sched_space).is_err());
+
+        let mut invalid_long = make_input(json!("a".repeat(129)), Value::Null);
         assert!(prepare_colab_submission_input(&mut invalid_long).is_err());
     }
 }

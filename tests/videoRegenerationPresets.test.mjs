@@ -269,3 +269,35 @@ test("duration, seed and reference mode are excluded from old and new presets an
   assert.equal(Object.hasOwn(patch, "generationRefImageSize"), false);
   assert.deepEqual(load(db, parse).presets[0].settings, settings);
 });
+
+test("local samplerName and scheduler persist, patch nodes, reject invalid input, and default legacy presets to euler + beta", () => {
+  const custom = { ...settings, samplerName: "dpmpp_2m", scheduler: "FlowMatchEulerDiscreteScheduler" };
+  const db = storage();
+  save(db, {
+    presets: [
+      { id: "legacy", name: "老预设", settings },
+      { id: "custom", name: "自定义采样调度", settings: custom },
+    ],
+    defaultPresetId: "legacy",
+  });
+  const loaded = load(db, parse);
+  assert.deepEqual(loaded.presets[0].settings, settings);
+  assert.deepEqual(loaded.presets[1].settings, custom);
+
+  const legacyPatch = videoPresetNodePatch(loaded.presets[0].settings, false);
+  assert.equal(legacyPatch.generationSamplerName, "euler");
+  assert.equal(legacyPatch.generationScheduler, "beta");
+
+  const customPatch = videoPresetNodePatch(loaded.presets[1].settings, false);
+  assert.equal(customPatch.generationSamplerName, "dpmpp_2m");
+  assert.equal(customPatch.generationScheduler, "FlowMatchEulerDiscreteScheduler");
+
+  assert.equal(match(loaded, { ...settings, samplerName: "euler", scheduler: "beta" })?.id, "legacy");
+  assert.equal(match(loaded, { ...settings, samplerName: "lcm", scheduler: "beta" }), undefined);
+  assert.equal(match(loaded, { ...settings, samplerName: "dpmpp_2m", scheduler: "FlowMatchEulerDiscreteScheduler" })?.id, "custom");
+  assert.equal(match(loaded, { ...settings, samplerName: "dpmpp_2m", scheduler: "karras" }), undefined);
+
+  for (const invalid of [{ samplerName: "" }, { samplerName: "bad space" }, { samplerName: 123 }, { scheduler: "  " }, { scheduler: "a\nb" }]) {
+    assert.equal(parse({ ...settings, ...invalid }), null);
+  }
+});

@@ -931,6 +931,10 @@ class TestSucanvasCli(unittest.TestCase):
                 "fixed",
                 "--seed",
                 "42",
+                "--sampler",
+                "res_2s",
+                "--scheduler",
+                "karras",
             ],
             self.env,
         )
@@ -945,11 +949,13 @@ class TestSucanvasCli(unittest.TestCase):
                     "aspectRatio": "16:9",
                     "seedMode": "fixed",
                     "seed": "42",
+                    "samplerName": "res_2s",
+                    "scheduler": "karras",
                 },
             ),
         )
 
-        # submit --source-node-id --prompt-version v7
+        # submit --source-node-id --prompt-version v7 --sampler --scheduler
         sub_v7 = run_cli(
             [
                 "submit",
@@ -959,6 +965,10 @@ class TestSucanvasCli(unittest.TestCase):
                 "node:text-1",
                 "--prompt-version",
                 "v7",
+                "--sampler",
+                "dpmpp_2m",
+                "--scheduler",
+                "beta",
                 "--request-id",
                 "req-v7",
             ],
@@ -968,6 +978,32 @@ class TestSucanvasCli(unittest.TestCase):
         self.assertEqual(self.state.last_submit["mode"], "node")
         self.assertEqual(self.state.last_submit["sourceNodeId"], "node:text-1")
         self.assertEqual(self.state.last_submit["promptVersion"], "v7")
+        self.assertEqual(self.state.last_submit["samplerName"], "dpmpp_2m")
+        self.assertEqual(self.state.last_submit["scheduler"], "beta")
+
+        # submit --channel colab --sampler --scheduler routes to colabSampler & colabScheduler
+        sub_colab = run_cli(
+            [
+                "submit",
+                "--canvas-id",
+                "canvas:1",
+                "--source-node-id",
+                "node:text-1",
+                "--channel",
+                "colab",
+                "--sampler",
+                "lcm",
+                "--scheduler",
+                "simple",
+                "--request-id",
+                "req-colab-sampling",
+            ],
+            self.env,
+        )
+        self.assertEqual(sub_colab.returncode, 0, sub_colab.stderr)
+        self.assertEqual(self.state.last_submit["channel"], "colab")
+        self.assertEqual(self.state.last_submit["colabSampler"], "lcm")
+        self.assertEqual(self.state.last_submit["colabScheduler"], "simple")
 
         # submit --prompt-version without --source-node-id fails cleanly
         bad_sub = run_cli(

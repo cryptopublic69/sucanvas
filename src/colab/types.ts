@@ -21,6 +21,7 @@ export type ColabProfileStatus = {
   diffusionModelName: string;
   allowedLoras: string[];
   samplerOptions?: string[];
+  schedulerOptions?: string[];
   error: string | null;
 };
 
@@ -39,6 +40,7 @@ export type ColabNodeContext = {
   loraOptions: string[];
   diffusionModelOptions: string[];
   samplerOptions: string[];
+  schedulerOptions: string[];
 };
 
 export type ColabSettingsParser = (value: unknown) => VideoRegenerationSettings | null;
@@ -63,6 +65,7 @@ export type ColabChannelController = {
   diffusionModelOptions: string[];
   diffusionModelCatalogLoaded: boolean;
   samplerOptions: string[];
+  schedulerOptions: string[];
   presetsByProfile: Record<ColabProfileId, VideoRegenerationPresetCollection>;
   loadProfilePresets: (profile: ColabProfileId) => VideoRegenerationPresetCollection;
   saveProfilePresets: (

@@ -5,6 +5,7 @@ import { colabProxyServerUrl, readColabProfile } from "./api";
 import {
   COLAB_ALLOWED_LORAS,
   COLAB_FALLBACK_SAMPLERS,
+  COLAB_FALLBACK_SCHEDULERS,
   emptyColabVideoPresetsByProfile,
   loadColabVideoPresets,
   saveColabVideoPresets,
@@ -36,6 +37,7 @@ export const DISABLED_COLAB_NODE_CONTEXT: ColabNodeContext = {
   loraOptions: [],
   diffusionModelOptions: [],
   samplerOptions: [],
+  schedulerOptions: [],
 };
 
 function sameAssetList(a: string[], b: string[]): boolean {
@@ -78,6 +80,9 @@ export function useColabChannelState({
   const [samplerOptions, setSamplerOptions] = useState<string[]>(() => (
     active ? [...COLAB_FALLBACK_SAMPLERS] : []
   ));
+  const [schedulerOptions, setSchedulerOptions] = useState<string[]>(() => (
+    active ? [...COLAB_FALLBACK_SCHEDULERS] : []
+  ));
   const [presetsByProfile, setPresetsByProfile] = useState<
     Record<ColabProfileId, VideoRegenerationPresetCollection>
   >(() => (
@@ -96,6 +101,7 @@ export function useColabChannelState({
       setDiffusionModelOptions([]);
       setDiffusionModelCatalogLoaded(false);
       setSamplerOptions(active ? [...COLAB_FALLBACK_SAMPLERS] : []);
+      setSchedulerOptions(active ? [...COLAB_FALLBACK_SCHEDULERS] : []);
       return;
     }
     setProfileLoading(true);
@@ -125,6 +131,14 @@ export function useColabChannelState({
           ? current
           : nextSamplers
       ));
+      const nextSchedulers = status.schedulerOptions?.length
+        ? status.schedulerOptions
+        : [...COLAB_FALLBACK_SCHEDULERS];
+      setSchedulerOptions((current) => (
+        current.length === nextSchedulers.length && current.every((item, i) => item === nextSchedulers[i])
+          ? current
+          : nextSchedulers
+      ));
     } catch {
       setProfileStatus((current) => (
         current ? { ...current, reachable: false, available: false } : null
@@ -143,6 +157,7 @@ export function useColabChannelState({
       setDiffusionModelOptions([]);
       setDiffusionModelCatalogLoaded(false);
       setSamplerOptions(active ? [...COLAB_FALLBACK_SAMPLERS] : []);
+      setSchedulerOptions(active ? [...COLAB_FALLBACK_SCHEDULERS] : []);
       return;
     }
     void refreshProfile();
@@ -238,9 +253,10 @@ export function useColabChannelState({
         loraOptions,
         diffusionModelOptions,
         samplerOptions,
+        schedulerOptions,
       }
       : DISABLED_COLAB_NODE_CONTEXT
-  ), [active, available, configured, diffusionModelOptions, loraOptions, presetsByProfile, profileStatus, samplerOptions]);
+  ), [active, available, configured, diffusionModelOptions, loraOptions, presetsByProfile, profileStatus, samplerOptions, schedulerOptions]);
 
   return {
     enabled: active,
@@ -262,6 +278,7 @@ export function useColabChannelState({
     diffusionModelOptions: active ? diffusionModelOptions : [],
     diffusionModelCatalogLoaded: active && diffusionModelCatalogLoaded,
     samplerOptions: active ? samplerOptions : [],
+    schedulerOptions: active ? schedulerOptions : [],
     presetsByProfile,
     loadProfilePresets,
     saveProfilePresets,

@@ -100,16 +100,16 @@ export function VideoModelSettingsPanel({
       </div>
       <section className="h3-model-parameters" aria-label="H3 模型参数">
         {selectedWorkflowModule?.uiSchema.groups.filter((group) => group.fields.some((field) => (
-          field.key !== "primaryVideoSteps"
-          && field.key !== "secondarySchedulerSteps"
+          !field.key.startsWith("secondary")
+          && field.key !== "primaryVideoSteps"
           && (field.key !== "primaryAudioSteps" || !workflowUsesSharedPrimarySteps(selectedWorkflowModule))
         ))).map((group, groupIndex) => (
           <div className="h3-model-parameter-group" key={group.id}>
             <strong>{group.title}</strong>
             <div className="h3-model-parameters-grid">
               {group.fields.filter((field) => (
-                field.key !== "primaryVideoSteps"
-                && field.key !== "secondarySchedulerSteps"
+                !field.key.startsWith("secondary")
+                && field.key !== "primaryVideoSteps"
                 && (field.key !== "primaryAudioSteps" || !workflowUsesSharedPrimarySteps(selectedWorkflowModule))
               )).map((field, fieldIndex) => (
                 <label key={field.key}>
