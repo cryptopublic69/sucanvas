@@ -578,6 +578,8 @@ def cmd_nodes(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, A
         params["kind"] = args.kind
     if args.node_id:
         params["nodeId"] = _validate_node_id(args.node_id)
+    if getattr(args, "include_versions", False):
+        params["includeVersions"] = "true"
     qs = f"?{urllib.parse.urlencode(params)}" if params else ""
     cid = urllib.parse.quote(args.canvas_id, safe="")
     return _http_json(settings, "GET", f"/v1/agent/canvases/{cid}/nodes{qs}")
@@ -716,8 +718,38 @@ def cmd_update_node(args: argparse.Namespace, settings: dict[str, Any]) -> dict[
         payload["x"] = args.x
     if args.y is not None:
         payload["y"] = args.y
-    if not payload:
-        raise CliError("Specify at least one field to update: --title, --x, or --y.")
+    if args.active_version is not None:
+        trimmed = args.active_version.strip()
+        if not trimmed:
+            raise CliError("--active-version cannot be empty.")
+        payload["activePromptVersion"] = trimmed
+    if args.clear_best_version and args.best_version is not None:
+        raise CliError("Specify only one of --best-version or --clear-best-version.")
+    if args.clear_best_version:
+        payload["clearBestPromptVersion"] = True
+    elif args.best_version is not None:
+        trimmed = args.best_version.strip()
+        if not trimmed:
+            raise CliError("--best-version cannot be empty (use --clear-best-version to clear).")
+        payload["bestPromptVersion"] = trimmed
+    if args.no_sync_duration:
+        payload["syncDownstreamDuration"] = False
+    if args.duration is not None:
+        payload["durationSeconds"] = args.duration
+    if args.aspect_ratio is not None:
+        trimmed = args.aspect_ratio.strip()
+        if not trimmed:
+            raise CliError("--aspect-ratio cannot be empty.")
+        payload["aspectRatio"] = trimmed
+    if args.seed_mode:
+        payload["seedMode"] = args.seed_mode
+    if args.seed is not None:
+        payload["seed"] = args.seed.strip()
+    if not payload or set(payload.keys()) == {"syncDownstreamDuration"}:
+        raise CliError(
+            "Specify at least one field to update: --title, --x, --y, --active-version, "
+            "--best-version, --clear-best-version, --duration, --aspect-ratio, --seed-mode, or --seed."
+        )
     canvas_id = _resolve_or_require_canvas_id(settings, args.canvas_id, node_id)
     cid = urllib.parse.quote(canvas_id, safe="")
     nid = urllib.parse.quote(node_id, safe="")
@@ -956,6 +988,13 @@ def cmd_submit(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, 
 
     if args.title:
         payload["title"] = args.title
+    if getattr(args, "prompt_version", None) is not None:
+        pv = args.prompt_version.strip()
+        if not pv:
+            raise CliError("--prompt-version cannot be empty.")
+        if not source_node_id:
+            raise CliError("--prompt-version requires --source-node-id.")
+        payload["promptVersion"] = pv
     if args.prompt_version_action:
         payload["promptVersionAction"] = args.prompt_version_action
     if args.no_prompt_node:
@@ -1198,6 +1237,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodes.add_argument("--canvas-id", required=True, help="Target canvas ID")
     p_nodes.add_argument("--kind", help="Optional node kind filter (text, video-generation, image, ...)")
     p_nodes.add_argument("--node-id", help="Optional exact node ID filter")
+    p_nodes.add_argument(
+        "--include-versions",
+        action="store_true",
+        help="Include full promptVersions history on text nodes",
+    )
     p_nodes.set_defaults(func=cmd_nodes)
 
     p_node = sub.add_parser("node", help="Inspect a single node by ID (auto-resolves canvas)", parents=[common])
@@ -1269,12 +1313,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_del_node.add_argument("--force", action="store_true", help="Force deletion even if referenced by active jobs")
     p_del_node.set_defaults(func=cmd_delete_node)
 
-    p_upd_node = sub.add_parser("update-node", help="Update a node's title or coordinates", parents=[common])
+    p_upd_node = sub.add_parser(
+        "update-node",
+        help="Update a node's title, coordinates, prompt version selection/star, or generator parameters without generating",
+        parents=[common],
+    )
     p_upd_node.add_argument("--canvas-id", help="Optional target canvas ID (auto-resolved from --node-id when omitted)")
     p_upd_node.add_argument("--node-id", required=True, help="Target node ID")
     p_upd_node.add_argument("--title", help="Updated node title")
     p_upd_node.add_argument("--x", type=float, help="Updated X coordinate")
     p_upd_node.add_argument("--y", type=float, help="Updated Y coordinate")
+    p_upd_node.add_argument(
+        "--active-version",
+        help="For text nodes: switch active prompt version (e.g. v7, 7, or version ID) without generating",
+    )
+    best_group = p_upd_node.add_mutually_exclusive_group()
+    best_group.add_argument(
+        "--best-version",
+        help="For text nodes: mark a prompt version as best/starred (e.g. v7 or version ID)",
+    )
+    best_group.add_argument(
+        "--clear-best-version",
+        action="store_true",
+        help="For text nodes: clear the best/starred prompt version",
+    )
+    p_upd_node.add_argument(
+        "--no-sync-duration",
+        action="store_true",
+        help="When switching --active-version or setting --duration on a text node, do not auto-sync downstream generator duration",
+    )
+    p_upd_node.add_argument(
+        "--duration",
+        type=float,
+        help="Duration seconds (on text node active version or video-generation node)",
+    )
+    p_upd_node.add_argument(
+        "--aspect-ratio",
+        help="For video-generation nodes: aspect ratio (16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 1:1, or 21:9 on external channels)",
+    )
+    p_upd_node.add_argument(
+        "--seed-mode",
+        choices=["random", "fixed"],
+        help="For video-generation nodes: seed mode",
+    )
+    p_upd_node.add_argument("--seed", help="For video-generation nodes: fixed seed value")
     p_upd_node.set_defaults(func=cmd_update_node)
 
     p_connect = sub.add_parser("connect", help="Create an edge between two nodes in a canvas", parents=[common])
@@ -1315,6 +1397,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit.add_argument("--info-file", help="Path to UTF-8 Chinese information/explanation file")
     p_submit.add_argument("--info", help="Inline information text")
     p_submit.add_argument("--title", help="Optional prompt node title")
+    p_submit.add_argument(
+        "--prompt-version",
+        help="When using --source-node-id: select/roll back to an earlier prompt version (e.g. v7, 7, or version ID) and generate from it",
+    )
     p_submit.add_argument(
         "--prompt-version-action",
         choices=["append", "overwrite", "none"],

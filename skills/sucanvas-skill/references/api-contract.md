@@ -8,7 +8,7 @@ All endpoints require `Authorization: Bearer <token>` (from SuCanvas Web `data/w
 `GET /v1/agent/capabilities`
 
 Returns:
-- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true }` (use for capability detection before invoking canvas mutation, node lookup, or live UI locate commands)
+- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true, promptVersionControl: true }` (use for capability detection before invoking canvas mutation, node lookup, prompt version control, or live UI locate commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured }`
 - `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, samplerOptions, error }`
@@ -28,16 +28,16 @@ Returns:
 - `GET /v1/agent/nodes/{nodeId}`: resolves any node across all canvases by its copied `node:...` ID without requiring `canvasId`.
 - `GET /v1/agent/canvases/{canvasId}/nodes/{nodeId}`: resolves a specific node inside `canvasId` (`404` if not in that canvas).
   - Both single-node endpoints reject empty or `"n/a"` IDs with `400 Bad Request` and missing nodes with `404 Not Found`.
-  - Both return `200 OK` `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` (where `relatedNodes` contains summarized immediate neighbor nodes plus `sourceGeneratorId` if present).
+  - Both return `200 OK` `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` (where `relatedNodes` contains summarized immediate neighbor nodes plus `sourceGeneratorId` if present; for `text` nodes, `node` also includes full `promptVersions[]`).
 - `POST /v1/agent/nodes/{nodeId}/locate` and `POST /v1/agent/canvases/{canvasId}/nodes/{nodeId}/locate`:
   - Body (optional JSON): `{ "openCanvas": true }` (`openCanvas` defaults to `true`; empty POST body is accepted).
   - Matches exact `nodeId`, case-insensitive ID, bare ID without the `node:` prefix, or a unique partial ID substring (>= 4 chars; returns `409 Conflict` with `{ error, candidates }` if multiple nodes match, `400` on empty/`"n/a"`, `404` if missing).
   - Broadcasts `canvas://node-locate` over SSE (`canvasId`, `nodeId`, `query`, `title`, `kind`, `openCanvas`, `ancestors`, `source: "agent"`, `requestedAt`) to authorized viewers so the open SuCanvas Web UI mirrors the local Node ID search bar — jumping to the target canvas/subcanvas when needed, centering the viewport on the node, selecting it, and pulsing its highlight ring.
   - Returns `200 OK` `{ ok, located, broadcast, event, canvasId, canvas, ancestors, openCanvas, node }`.
-- `GET /v1/agent/canvases/{canvasId}/nodes?kind=<optional-kind>&nodeId=<optional-node-id>`:
+- `GET /v1/agent/canvases/{canvasId}/nodes?kind=<optional-kind>&nodeId=<optional-node-id>&includeVersions=true|false`:
   - Returns `{ ok, canvas, nodes, edges }`:
   - Every summarized node includes `id`, `canvasId`, `kind`, `title`, `x`, `y`, `width`, `height`, `status`, `incomingNodeIds` (ordered by `edges.created_at ASC`), and `outgoingNodeIds`.
-  - `text` nodes also include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `versionCount`, `generationOptions`, `referenceSelection`.
+  - `text` nodes also include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `bestVersionId`, `bestVersionLabel`, `versionCount`, `versionLabels`, `generationOptions`, `durationOverrideSeconds`, `durationSeconds`, `referenceSelection`, and (when `includeVersions=true`, `nodeId` filter is set, or via single-node `GET`) full `promptVersions[]` (`{ id, label, title, text, information, createdAt, source, generationOptions, durationOverrideSeconds, durationSeconds, referenceSelection, isActive, isBest }`).
   - `video-generation` nodes also include `workflowModuleId`, `generationMode`, `generationChannel`, `presetId`, `presetName`, `aspectRatio`, `durationSeconds`.
   - Media, generated, and folder nodes (`image`, `audio`, `video`, `generated-image`, `generated-video`, `folder`, etc.) also include `originalName`, `assetPath`, `videoUrl`, `sourceGeneratorId`, `materialNote`, `childCanvasId`, `externalProvider`, `externalModelId`, `externalModelLabel`, `costCredits`, `generationPlaceholder`.
 
@@ -61,7 +61,8 @@ Key fields:
 - Entry mode:
   - `mode: "standalone"` (default when `sourceNodeId` omitted): requires `prompt`; optional `title`, `information`, `createPromptNode` (default `true`), `images` / `audios` / `videos` (prefer `node:...` / `{ nodeId: "node:...", role }` created via `upload --create-node`; `sucanvas.py` enforces `node:` IDs, while the HTTP API also auto-links/creates top-aligned media nodes + `input` edges if a raw `assetRef` is supplied). Places new prompt & `video-generation` nodes column-aligned below existing ones.
   - `mode: "node"` (inferred when `sourceNodeId` is set): `sourceNodeId` points to an existing `text` or `video-generation` node in `canvasId`.
-  - `promptVersionAction` (used in `mode: "node"`, default `"append"`): `"append"` automatically appends `v2`/`v3` in the target `text` node's `promptVersions` and activates it when `prompt`/`information` changes; `"overwrite"` updates the active version in place; `"none"` keeps `promptVersions` unchanged.
+  - `promptVersion` (optional in `mode: "node"`, aliases `promptVersionId` / `promptVersionLabel`): selects a specific historical version on the target `text` node by version ID, label (e.g. `"v7"`, case-insensitive), or bare number (`"7"`). Reads that version's `text`, `information`, `referenceSelection`, and `durationSeconds`, and activates it on the `text` node unless `promptVersionAction: "none"`.
+  - `promptVersionAction` (used in `mode: "node"`, default `"append"`): `"append"` automatically appends `v2`/`v3` in the target `text` node's `promptVersions` and activates it when `prompt`/`information` changes; `"overwrite"` updates the selected/active version in place; `"none"` keeps `promptVersions` and `activePromptVersionId` unchanged.
 - Channel & options:
   - `channel`: `"local"` (default), `"colab"`, `"jimeng-cn"`, `"dreamina-jp"`, `"libtv"`, or `"lovart"`.
   - For H3 (`local` / `colab`): `preset` (exact name or ID from `capabilities`; default to the `isDefault: true` preset unless explicitly overridden). Note: in `mode: "node"`, always send `preset` explicitly when switching presets (`sucanvas.py submit` auto-populates the local default preset unless `--keep-node-preset` is passed); also note a known server edge case where stale generator-node parameters may take precedence in ComfyUI even when `job.presetName` reports otherwise — verify downloaded MP4s with `ffprobe` (`sucanvas.py download` checks this automatically). Supported options: `durationSeconds` (2..15), `aspectRatio` (`16:9`, `9:16`, `4:3`, `3:4`, `3:2`, `2:3`, `1:1`), `seedMode` (`random`|`fixed`), `seed`, `refImageSize` (`match`|`max`), `workflowModuleId`, `colabSampler`, `secondarySamplingEnabled`.
@@ -95,10 +96,18 @@ Returns `202 Accepted` immediately with `{ ok, canvasCreated, deduplicated, job 
 - Returns `409 Conflict` with `blockingJobIds` if referenced by active `queued`/`running` jobs unless `force=true`. Rejects deleting `folder` nodes (`400`).
 - Returns `200 OK` `{ ok, deletedNodeId, deletedEdgeIds }`.
 
-### 10. Update node metadata / coordinates
+### 10. Update node metadata, coordinates, prompt versions & generator parameters
 `PATCH /v1/agent/canvases/{canvasId}/nodes/{nodeId}`
-- Body (optional fields): `{ "title": "...", "x": 120, "y": 3040 }`
-- Touches `canvas.updatedAt`, broadcasts `canvas://node-updated`, and returns `200 OK` `{ ok, node }`.
+- Body (optional fields):
+  - Common: `{ "title": "...", "x": 120, "y": 3040 }`
+  - `text` prompt version controls (without triggering generation):
+    - `activePromptVersion` (aliases `activeVersion`, `activePromptVersionId`): `"v7"`, `"7"`, or exact version ID — switches `activePromptVersionId`, syncs top-level `text`/`information`/`referenceSelection`, clears stale `manualSavedPromptContent`, and (when `syncDownstreamDuration` is not `false`) syncs connected active downstream `video-generation` node `generationDuration` to that version's `durationSeconds` if within bounds.
+    - `bestPromptVersion` (aliases `bestVersion`, `bestPromptVersionId`): marks a version as `bestPromptVersionId` (starred); pass `""` or `clearBestPromptVersion: true` to clear.
+    - `durationSeconds` (`2..30`): updates active version's `generationOptions.durationSeconds` (clearing stale `durationOverrideSeconds`) and syncs downstream generator duration when `syncDownstreamDuration` is not `false`.
+    - `syncDownstreamDuration` (default `true`): set `false` to update the `text` node without modifying downstream `video-generation` duration.
+  - `video-generation` parameter controls (without triggering generation):
+    - `durationSeconds` (`2..15` local/colab, model bounds on external channels), `aspectRatio`, `seedMode` (`"random"` | `"fixed"`), `seed`.
+- Touches `canvas.updatedAt`, broadcasts `canvas://node-updated` (for the target node and any synced downstream generator nodes), and returns `200 OK` `{ ok, node, summary, syncedGeneratorNodeIds }`.
 
 ### 11. Edge mutations & ordered generation inputs
 - `POST /v1/agent/canvases/{canvasId}/edges`

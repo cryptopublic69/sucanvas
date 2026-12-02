@@ -48,7 +48,7 @@ python3 scripts/sucanvas.py capabilities
     ```bash
     python3 scripts/sucanvas.py node --node-id "<nodeId>"
     ```
-  - `node` returns `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` so you immediately know its `canvasId`, `kind`, `materialNote`, `sourceGeneratorId`, and connected upstream/downstream nodes (e.g., tracing a `generated-video` back to its `video-generation` and `text` nodes).
+  - `node` returns `{ ok, canvasId, canvas, node, incomingEdges, outgoingEdges, relatedNodes }` so you immediately know its `canvasId`, `kind`, `materialNote`, `sourceGeneratorId`, connected upstream/downstream nodes, and for `text` nodes its full `promptVersions[]` history (`id`, `label`, `text`, `durationSeconds`, `isActive`, `isBest`). Use `nodes --canvas-id "<canvasId>" --include-versions` to inspect version history across all text nodes in a canvas.
   - **Live Canvas Search & Locate Synchronization (`locate`)**: when the user asks you to search for, find, jump to, or highlight a node in the SuCanvas canvas (and `capabilities` `features.nodeLocate` is `true`), run:
     ```bash
     python3 scripts/sucanvas.py locate --node-id "<nodeId>"
@@ -84,6 +84,19 @@ python3 scripts/sucanvas.py capabilities
   **Default rule when revising the same scene/shot (v2, v3...)**: pass `--source-node-id "<textNodeId-or-generatorNodeId>"` instead of creating a duplicate standalone set.
   - When `--prompt` / `--prompt-file` or `--info` / `--info-file` differs from the active version, the server automatically appends `v2` / `v3` inside that `text` node's prompt iterator (`--prompt-version-action append`, default), switches `activePromptVersionId` to it, reuses the connected `video-generation` node & reference edges, and places the new output video neatly to the right of the latest output video from that generator.
   - Pass `--prompt-version-action none` to run a one-off prompt override without adding a version, or `overwrite` to update the active version in place.
+  - **Roll back / re-roll an earlier prompt version**: pass `--prompt-version v7` (or exact version ID) with `--source-node-id` to activate `v7` on the `text` node and immediately submit generation using `v7`'s prompt & duration (without creating a duplicate `v9`); pair with `--prompt-version-action none` to test an earlier version once without changing the UI's active version:
+    ```bash
+    python3 scripts/sucanvas.py submit \
+      --source-node-id "<textNodeId-or-generatorNodeId>" \
+      --prompt-version v7 \
+      --request-id "reroll-v7-1"
+    ```
+  - **Switch or star a prompt version / adjust generator parameters WITHOUT generating**: use `update-node` (`features.promptVersionControl`):
+    ```bash
+    python3 scripts/sucanvas.py update-node --node-id "<textNodeId>" --active-version v7 --best-version v7
+    python3 scripts/sucanvas.py update-node --node-id "<genNodeId>" --duration 13 --aspect-ratio 16:9
+    ```
+    Switching `--active-version` on a `text` node automatically updates the card's active version in the live UI and syncs connected downstream generator duration unless `--no-sync-duration` is passed.
   - Without `--prompt-file`, it directly triggers generation from the active version:
   ```bash
   python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>"

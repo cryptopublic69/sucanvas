@@ -1014,6 +1014,7 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "nodePatch": true,
             "nodeLookup": true,
             "nodeLocate": true,
+            "promptVersionControl": true,
         },
         "kinds": ["h3-video", "external-video"],
         "channels": channels,
@@ -1213,6 +1214,149 @@ async fn create_canvas(
 struct CanvasNodesQuery {
     kind: Option<String>,
     node_id: Option<String>,
+    #[serde(default)]
+    include_versions: Option<bool>,
+}
+
+enum PromptVersionLookupError {
+    Invalid(String),
+    NotFound(String),
+    Ambiguous(String),
+}
+
+impl PromptVersionLookupError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Invalid(msg) => api_error(StatusCode::BAD_REQUEST, msg),
+            Self::NotFound(msg) => api_error(StatusCode::NOT_FOUND, msg),
+            Self::Ambiguous(msg) => api_error(StatusCode::CONFLICT, msg),
+        }
+    }
+}
+
+fn prompt_version_duration_seconds(version: &Value) -> Option<f64> {
+    version
+        .get("durationOverrideSeconds")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            version
+                .pointer("/generationOptions/durationSeconds")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+}
+
+fn find_prompt_version_index(
+    versions: &[Value],
+    selector: &str,
+) -> Result<usize, PromptVersionLookupError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(PromptVersionLookupError::Invalid(
+            "提示词版本标识不能为空".to_owned(),
+        ));
+    }
+    if let Some(idx) = versions
+        .iter()
+        .position(|v| v.get("id").and_then(Value::as_str) == Some(trimmed))
+    {
+        return Ok(idx);
+    }
+    let label_matches: Vec<usize> = versions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            v.get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|label| label.eq_ignore_ascii_case(trimmed))
+                .map(|_| idx)
+        })
+        .collect();
+    if label_matches.len() == 1 {
+        return Ok(label_matches[0]);
+    }
+    if label_matches.len() > 1 {
+        return Err(PromptVersionLookupError::Ambiguous(format!(
+            "提示词版本标签 `{trimmed}` 存在多个匹配项，请改用版本 ID"
+        )));
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let prefixed = format!("v{trimmed}");
+        let digit_matches: Vec<usize> = versions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, v)| {
+                v.get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| label.eq_ignore_ascii_case(&prefixed))
+                    .map(|_| idx)
+            })
+            .collect();
+        if digit_matches.len() == 1 {
+            return Ok(digit_matches[0]);
+        }
+        if digit_matches.len() > 1 {
+            return Err(PromptVersionLookupError::Ambiguous(format!(
+                "提示词版本标签 `{prefixed}` 存在多个匹配项，请改用版本 ID"
+            )));
+        }
+    }
+    let available = versions
+        .iter()
+        .filter_map(|v| v.get("label").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if available.is_empty() {
+        String::new()
+    } else {
+        format!("（可用版本：{available}）")
+    };
+    Err(PromptVersionLookupError::NotFound(format!(
+        "找不到提示词版本 `{trimmed}`{suffix}"
+    )))
+}
+
+fn summarize_prompt_version(version: &Value, active_id: &str, best_id: &str) -> Value {
+    let id = version.get("id").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "id": version.get("id").cloned().unwrap_or(Value::Null),
+        "label": version.get("label").cloned().unwrap_or(Value::Null),
+        "title": version.get("title").cloned().unwrap_or(Value::Null),
+        "text": version.get("text").cloned().unwrap_or(Value::Null),
+        "information": version.get("information").cloned().unwrap_or(Value::Null),
+        "createdAt": version.get("createdAt").cloned().unwrap_or(Value::Null),
+        "source": version.get("source").cloned().unwrap_or(Value::Null),
+        "generationOptions": version.get("generationOptions").cloned().unwrap_or(Value::Null),
+        "durationOverrideSeconds": version.get("durationOverrideSeconds").cloned().unwrap_or(Value::Null),
+        "durationSeconds": prompt_version_duration_seconds(version).map(|d| json!(d)).unwrap_or(Value::Null),
+        "referenceSelection": version.get("referenceSelection").cloned().unwrap_or(Value::Null),
+        "isActive": !active_id.is_empty() && id == active_id,
+        "isBest": !best_id.is_empty() && id == best_id,
+    })
+}
+
+fn apply_selected_prompt_version_to_content(
+    content_map: &mut Map<String, Value>,
+    version: &Value,
+) {
+    let version_id = version.get("id").and_then(Value::as_str).unwrap_or("");
+    let text = version.get("text").and_then(Value::as_str).unwrap_or("");
+    let information = version
+        .get("information")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    content_map.insert("activePromptVersionId".to_owned(), json!(version_id));
+    content_map.insert("text".to_owned(), json!(text));
+    content_map.insert("information".to_owned(), json!(information));
+    if let Some(rs) = version.get("referenceSelection").filter(|v| !v.is_null()) {
+        content_map.insert("referenceSelection".to_owned(), rs.clone());
+    } else {
+        content_map.remove("referenceSelection");
+    }
+    content_map.remove("manualSavedPromptContent");
 }
 
 fn active_prompt_version(node: &NodeRecord) -> Option<&Value> {
@@ -1255,36 +1399,38 @@ struct ActivePromptFields {
     reference_selection: Option<Value>,
 }
 
-fn extract_prompt_node_fields(node: &NodeRecord) -> ActivePromptFields {
-    let active_ver = active_prompt_version(node);
-    let text = active_ver
+fn extract_prompt_fields_from_version(
+    node: &NodeRecord,
+    target_ver: Option<&Value>,
+) -> ActivePromptFields {
+    let text = target_ver
         .and_then(|v| v.get("text").and_then(Value::as_str))
         .or_else(|| node.content.get("text").and_then(Value::as_str))
         .unwrap_or("")
         .trim()
         .to_owned();
-    let information = active_ver
+    let information = target_ver
         .and_then(|v| v.get("information").and_then(Value::as_str))
         .or_else(|| node.content.get("information").and_then(Value::as_str))
         .unwrap_or("")
         .to_owned();
-    let title = active_ver
+    let title = target_ver
         .and_then(|v| v.get("title").and_then(Value::as_str))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&node.title)
         .to_owned();
-    let version_id = active_ver
+    let version_id = target_ver
         .and_then(|v| v.get("id").and_then(Value::as_str))
         .unwrap_or("")
         .to_owned();
-    let version_label = active_ver
+    let version_label = target_ver
         .and_then(|v| v.get("label").and_then(Value::as_str))
         .unwrap_or("")
         .to_owned();
-    let duration_seconds = active_ver
-        .and_then(|v| v.pointer("/generationOptions/durationSeconds"))
-        .and_then(Value::as_f64);
-    let reference_selection = active_ver.and_then(|v| v.get("referenceSelection")).cloned();
+    let duration_seconds = target_ver.and_then(prompt_version_duration_seconds);
+    let reference_selection = target_ver
+        .and_then(|v| v.get("referenceSelection"))
+        .cloned();
     ActivePromptFields {
         text,
         information,
@@ -1301,6 +1447,16 @@ fn summarize_node(
     web_settings: &BTreeMap<String, String>,
     node: &NodeRecord,
     edges: &[crate::models::EdgeRecord],
+) -> Value {
+    summarize_node_with_options(state, web_settings, node, edges, false)
+}
+
+fn summarize_node_with_options(
+    state: &WebState,
+    web_settings: &BTreeMap<String, String>,
+    node: &NodeRecord,
+    edges: &[crate::models::EdgeRecord],
+    include_prompt_versions: bool,
 ) -> Value {
     let mut normalized = serde_json::to_value(node).unwrap_or(Value::Null);
     rpc::normalize_result(state, &mut normalized);
@@ -1330,6 +1486,24 @@ fn summarize_node(
     });
     if node.kind == "text" {
         let active_version = active_prompt_version(node);
+        let versions_arr = content.get("promptVersions").and_then(Value::as_array);
+        let active_id = active_version
+            .and_then(|v| v.get("id").and_then(Value::as_str))
+            .or_else(|| content.get("activePromptVersionId").and_then(Value::as_str))
+            .unwrap_or("");
+        let best_id = content
+            .get("bestPromptVersionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let best_version = (!best_id.is_empty())
+            .then(|| {
+                versions_arr.and_then(|arr| {
+                    arr.iter()
+                        .find(|v| v.get("id").and_then(Value::as_str) == Some(best_id))
+                })
+            })
+            .flatten();
         let text = active_version
             .and_then(|v| v.get("text").and_then(Value::as_str))
             .or_else(|| content.get("text").and_then(Value::as_str))
@@ -1352,20 +1526,48 @@ fn summarize_node(
             .and_then(|v| v.get("label"))
             .cloned()
             .unwrap_or(Value::Null);
-        summary["versionCount"] = json!(node
-            .content
-            .get("promptVersions")
-            .and_then(Value::as_array)
-            .map(|v| v.len())
-            .unwrap_or(0));
+        summary["bestVersionId"] = if best_id.is_empty() {
+            Value::Null
+        } else {
+            json!(best_id)
+        };
+        summary["bestVersionLabel"] = best_version
+            .and_then(|v| v.get("label"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        summary["versionCount"] = json!(versions_arr.map(|v| v.len()).unwrap_or(0));
+        summary["versionLabels"] = json!(versions_arr
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.get("label").and_then(Value::as_str).map(|s| json!(s)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default());
         summary["generationOptions"] = active_version
             .and_then(|v| v.get("generationOptions"))
             .cloned()
+            .unwrap_or(Value::Null);
+        summary["durationOverrideSeconds"] = active_version
+            .and_then(|v| v.get("durationOverrideSeconds"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        summary["durationSeconds"] = active_version
+            .and_then(prompt_version_duration_seconds)
+            .map(|d| json!(d))
             .unwrap_or(Value::Null);
         summary["referenceSelection"] = active_version
             .and_then(|v| v.get("referenceSelection"))
             .cloned()
             .unwrap_or(Value::Null);
+        if include_prompt_versions {
+            summary["promptVersions"] = json!(versions_arr
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| summarize_prompt_version(v, active_id, best_id))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default());
+        }
     } else if node.kind == "video-generation" {
         summary["workflowModuleId"] = content
             .get("workflowModuleId")
@@ -1511,7 +1713,7 @@ async fn build_node_lookup_response(
         "ok": true,
         "canvasId": snapshot.canvas.id,
         "canvas": snapshot.canvas,
-        "node": summarize_node(state, &web_settings, node, &snapshot.edges),
+        "node": summarize_node_with_options(state, &web_settings, node, &snapshot.edges, true),
         "incomingEdges": incoming_edges,
         "outgoingEdges": outgoing_edges,
         "relatedNodes": related_nodes,
@@ -1768,6 +1970,7 @@ async fn get_canvas_nodes(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let include_versions = query.include_versions.unwrap_or(false) || node_id_filter.is_some();
     let web_settings = {
         let _guard = state.settings_guard.lock().await;
         read_web_settings(&state)
@@ -1777,7 +1980,9 @@ async fn get_canvas_nodes(
         .iter()
         .filter(|node| kind_filter.is_none_or(|kind| node.kind == kind))
         .filter(|node| node_id_filter.is_none_or(|target_id| node.id == target_id))
-        .map(|node| summarize_node(&state, &web_settings, node, &snapshot.edges))
+        .map(|node| {
+            summarize_node_with_options(&state, &web_settings, node, &snapshot.edges, include_versions)
+        })
         .collect::<Vec<_>>();
     Json(json!({
         "ok": true,
@@ -2923,6 +3128,110 @@ struct PatchNodeInput {
     x: Option<f64>,
     #[serde(default)]
     y: Option<f64>,
+    #[serde(default, alias = "activeVersion", alias = "activePromptVersionId")]
+    active_prompt_version: Option<String>,
+    #[serde(default, alias = "bestVersion", alias = "bestPromptVersionId")]
+    best_prompt_version: Option<String>,
+    #[serde(default)]
+    clear_best_prompt_version: Option<bool>,
+    #[serde(default)]
+    sync_downstream_duration: Option<bool>,
+    #[serde(default)]
+    duration_seconds: Option<f64>,
+    #[serde(default)]
+    aspect_ratio: Option<String>,
+    #[serde(default)]
+    seed_mode: Option<String>,
+    #[serde(default)]
+    seed: Option<String>,
+}
+
+fn generator_external_spec(content: &Value) -> Option<ExternalVideoModelSpec> {
+    let channel = content
+        .get("generationChannel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("local");
+    let provider = ProviderId::from_str(channel).or_else(|| {
+        (!channel.eq_ignore_ascii_case("local") && !channel.eq_ignore_ascii_case("colab"))
+            .then(|| {
+                content
+                    .get("externalProvider")
+                    .and_then(Value::as_str)
+                    .and_then(ProviderId::from_str)
+            })
+            .flatten()
+    })?;
+    let model_id = content.get("externalModelId").and_then(Value::as_str);
+    Some(resolve_model_spec(provider, model_id))
+}
+
+fn duration_bounds_for_generator(content: &Value) -> (i64, i64) {
+    if let Some(spec) = generator_external_spec(content) {
+        (spec.min_duration, spec.max_duration)
+    } else {
+        (2, 15)
+    }
+}
+
+fn validate_generator_aspect_ratio(content: &Value, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("aspectRatio 不能为空".to_owned());
+    }
+    let options: Vec<String> = if let Some(spec) = generator_external_spec(content) {
+        spec.aspect_ratios
+    } else {
+        ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "1:1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    match_canonical_option(&options, trimmed)
+        .ok_or_else(|| format!("不支持的画幅比 `{trimmed}`（可选：{}）", options.join(", ")))
+}
+
+fn is_active_text_input_for_generator(
+    gen: &NodeRecord,
+    text_node_id: &str,
+    edges: &[crate::models::EdgeRecord],
+    nodes_by_id: &HashMap<&str, &NodeRecord>,
+) -> bool {
+    let has_edge = edges
+        .iter()
+        .any(|e| e.source_node_id == text_node_id && e.target_node_id == gen.id);
+    if !has_edge {
+        return false;
+    }
+    if let Some(active_id) = gen
+        .content
+        .get("activeTextInputId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return active_id == text_node_id;
+    }
+    let incoming_text_ids: Vec<&str> = edges
+        .iter()
+        .filter(|e| e.target_node_id == gen.id)
+        .filter_map(|e| {
+            nodes_by_id
+                .get(e.source_node_id.as_str())
+                .filter(|n| n.kind == "text")
+                .map(|n| n.id.as_str())
+        })
+        .collect();
+    if let Some(order) = gen.content.get("textInputOrder").and_then(Value::as_array) {
+        for entry in order {
+            if let Some(ordered_id) = entry.as_str() {
+                if incoming_text_ids.contains(&ordered_id) {
+                    return ordered_id == text_node_id;
+                }
+            }
+        }
+    }
+    incoming_text_ids.first().copied() == Some(text_node_id)
 }
 
 async fn patch_canvas_node(
@@ -2941,6 +3250,17 @@ async fn patch_canvas_node(
             return api_error(StatusCode::BAD_REQUEST, "无效的 y 坐标");
         }
     }
+    if let Some(duration) = input.duration_seconds {
+        if !duration.is_finite() {
+            return api_error(StatusCode::BAD_REQUEST, "无效的 durationSeconds");
+        }
+    }
+    if input.clear_best_prompt_version == Some(true) && input.best_prompt_version.is_some() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bestPromptVersion 与 clearBestPromptVersion 不能同时传入",
+        );
+    }
     let trimmed_title = input
         .title
         .as_deref()
@@ -2949,8 +3269,8 @@ async fn patch_canvas_node(
         .map(str::to_owned);
 
     let _guard = state.media_guard.clone().lock_owned().await;
-    match state.core.database.get_node_in_canvas(&canvas_id, &node_id) {
-        Ok(Some(_)) => {}
+    let existing_node = match state.core.database.get_node_in_canvas(&canvas_id, &node_id) {
+        Ok(Some(node)) => node,
         Ok(None) => {
             return api_error(
                 StatusCode::NOT_FOUND,
@@ -2958,12 +3278,182 @@ async fn patch_canvas_node(
             )
         }
         Err(error) => return canvas_error_response(error),
+    };
+
+    let has_prompt_version_fields = input.active_prompt_version.is_some()
+        || input.best_prompt_version.is_some()
+        || input.clear_best_prompt_version == Some(true);
+    let has_generator_only_fields =
+        input.aspect_ratio.is_some() || input.seed_mode.is_some() || input.seed.is_some();
+
+    if has_prompt_version_fields && existing_node.kind != "text" {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "只有 text 提示词节点支持版本切换或标星，当前节点类型为：{}",
+                existing_node.kind
+            ),
+        );
+    }
+    if has_generator_only_fields && existing_node.kind != "video-generation" {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "aspectRatio / seedMode / seed 仅支持 video-generation 节点，当前节点类型为：{}",
+                existing_node.kind
+            ),
+        );
+    }
+    if input.duration_seconds.is_some()
+        && existing_node.kind != "text"
+        && existing_node.kind != "video-generation"
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "durationSeconds 仅支持 text 或 video-generation 节点，当前节点类型为：{}",
+                existing_node.kind
+            ),
+        );
+    }
+
+    let mut content_patch: Option<Value> = None;
+    let mut should_sync_downstream = false;
+
+    if existing_node.kind == "text"
+        && (has_prompt_version_fields || input.duration_seconds.is_some())
+    {
+        let mut content_map = existing_node.content.as_object().cloned().unwrap_or_default();
+        let mut versions: Vec<Value> = content_map
+            .get("promptVersions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(ref selector) = input.active_prompt_version {
+            if versions.is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "该提示词节点没有历史版本记录");
+            }
+            let idx = match find_prompt_version_index(&versions, selector) {
+                Ok(idx) => idx,
+                Err(err) => return err.into_response(),
+            };
+            let target_ver = versions[idx].clone();
+            apply_selected_prompt_version_to_content(&mut content_map, &target_ver);
+        }
+
+        if input.clear_best_prompt_version == Some(true)
+            || input
+                .best_prompt_version
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            content_map.insert("bestPromptVersionId".to_owned(), json!(""));
+            content_map.remove("manualSavedPromptContent");
+        } else if let Some(ref selector) = input.best_prompt_version {
+            if versions.is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "该提示词节点没有历史版本记录");
+            }
+            let idx = match find_prompt_version_index(&versions, selector) {
+                Ok(idx) => idx,
+                Err(err) => return err.into_response(),
+            };
+            let best_id = versions[idx]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if best_id.is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "目标版本缺少 id，无法标星");
+            }
+            content_map.insert("bestPromptVersionId".to_owned(), json!(best_id));
+            content_map.remove("manualSavedPromptContent");
+        }
+
+        if let Some(duration) = input.duration_seconds {
+            if versions.is_empty() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "该提示词节点没有可设置时长的激活版本",
+                );
+            }
+            let dur_int = duration.round() as i64;
+            if !(2..=30).contains(&dur_int) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("durationSeconds 必须在 2..=30 之间，当前为：{dur_int}"),
+                );
+            }
+            let active_id = content_map
+                .get("activePromptVersionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let idx = versions
+                .iter()
+                .position(|v| v.get("id").and_then(Value::as_str) == Some(active_id.as_str()))
+                .unwrap_or(versions.len() - 1);
+            if let Some(obj) = versions[idx].as_object_mut() {
+                let mut opts = obj
+                    .get("generationOptions")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                opts.insert("durationSeconds".to_owned(), json!(dur_int));
+                obj.insert("generationOptions".to_owned(), Value::Object(opts));
+                obj.remove("durationOverrideSeconds");
+            }
+            content_map.insert("promptVersions".to_owned(), Value::Array(versions));
+            content_map.remove("manualSavedPromptContent");
+        }
+
+        should_sync_downstream = (input.active_prompt_version.is_some()
+            || input.duration_seconds.is_some())
+            && input.sync_downstream_duration.unwrap_or(true);
+        content_patch = Some(Value::Object(content_map));
+    } else if existing_node.kind == "video-generation"
+        && (input.duration_seconds.is_some() || has_generator_only_fields)
+    {
+        let mut content_map = existing_node.content.as_object().cloned().unwrap_or_default();
+        if let Some(duration) = input.duration_seconds {
+            let dur_int = duration.round() as i64;
+            let (min_d, max_d) = duration_bounds_for_generator(&existing_node.content);
+            if !(min_d..=max_d).contains(&dur_int) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("当前生成节点时长必须在 {min_d}..={max_d} 秒之间，收到：{dur_int}"),
+                );
+            }
+            content_map.insert("generationDuration".to_owned(), json!(dur_int));
+        }
+        if let Some(ref raw_ratio) = input.aspect_ratio {
+            let canonical = match validate_generator_aspect_ratio(&existing_node.content, raw_ratio)
+            {
+                Ok(val) => val,
+                Err(msg) => return api_error(StatusCode::BAD_REQUEST, msg),
+            };
+            content_map.insert("generationAspectRatio".to_owned(), json!(canonical));
+        }
+        if let Some(ref raw_seed_mode) = input.seed_mode {
+            let normalized = raw_seed_mode.trim().to_ascii_lowercase();
+            if normalized != "random" && normalized != "fixed" {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("无效的 seedMode：`{raw_seed_mode}`（应为 random 或 fixed）"),
+                );
+            }
+            content_map.insert("seedMode".to_owned(), json!(normalized));
+        }
+        if let Some(ref raw_seed) = input.seed {
+            content_map.insert("generationSeed".to_owned(), json!(raw_seed.trim()));
+        }
+        content_patch = Some(Value::Object(content_map));
     }
 
     let updated = match state.core.database.update_node(UpdateNodeInput {
         id: node_id,
         title: trimmed_title,
-        content: None,
+        content: content_patch,
         x: input.x,
         y: input.y,
         width: None,
@@ -2974,9 +3464,72 @@ async fn patch_canvas_node(
         Err(error) => return canvas_error_response(error),
     };
     let _ = state.handle.emit("canvas://node-updated", updated.clone());
+
+    let mut synced_generator_ids = Vec::<String>::new();
+    if should_sync_downstream {
+        if let Some(dur) = active_prompt_version(&updated).and_then(prompt_version_duration_seconds)
+        {
+            if let Ok(snapshot) = state.core.database.load_project(&canvas_id) {
+                let nodes_by_id: HashMap<&str, &NodeRecord> = snapshot
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.as_str(), n))
+                    .collect();
+                let dur_int = dur.round() as i64;
+                for gen in snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == "video-generation")
+                {
+                    if !is_active_text_input_for_generator(
+                        gen,
+                        &updated.id,
+                        &snapshot.edges,
+                        &nodes_by_id,
+                    ) {
+                        continue;
+                    }
+                    let (min_d, max_d) = duration_bounds_for_generator(&gen.content);
+                    if !(min_d..=max_d).contains(&dur_int) {
+                        continue;
+                    }
+                    let mut gen_map = gen.content.as_object().cloned().unwrap_or_default();
+                    gen_map.insert("generationDuration".to_owned(), json!(dur_int));
+                    if let Ok(synced_gen) = state.core.database.update_node(UpdateNodeInput {
+                        id: gen.id.clone(),
+                        title: None,
+                        content: Some(Value::Object(gen_map)),
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        status: None,
+                    }) {
+                        synced_generator_ids.push(synced_gen.id.clone());
+                        let _ = state.handle.emit("canvas://node-updated", synced_gen);
+                    }
+                }
+            }
+        }
+    }
+
+    let snapshot_edges = state
+        .core
+        .database
+        .load_project(&canvas_id)
+        .map(|s| s.edges)
+        .unwrap_or_default();
+    let web_settings = {
+        let _guard = state.settings_guard.lock().await;
+        read_web_settings(&state)
+    };
+    let summary =
+        summarize_node_with_options(&state, &web_settings, &updated, &snapshot_edges, true);
     Json(json!({
         "ok": true,
         "node": updated,
+        "summary": summary,
+        "syncedGeneratorNodeIds": synced_generator_ids,
     }))
     .into_response()
 }
@@ -3197,6 +3750,8 @@ struct SubmitJobInput {
     information: Option<String>,
     #[serde(default)]
     create_prompt_node: Option<bool>,
+    #[serde(default, alias = "promptVersionId", alias = "promptVersionLabel")]
+    prompt_version: Option<String>,
     #[serde(default)]
     prompt_version_action: Option<String>,
     #[serde(default)]
@@ -4732,6 +5287,23 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
         );
     }
 
+    let requested_prompt_version = match input.prompt_version.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "promptVersion 不能为空");
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    if requested_prompt_version.is_some() && entry_mode != "node" {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "promptVersion 只能配合 mode=node 和 sourceNodeId 使用",
+        );
+    }
+
     let prompt_version_action = match input
         .prompt_version_action
         .as_deref()
@@ -4916,6 +5488,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
     let mut existing_gen_channel = String::new();
     let mut source_node_record: Option<NodeRecord> = None;
     let mut target_text_node: Option<NodeRecord> = None;
+    let mut selected_prompt_version_id: Option<String> = None;
     let mut existing_active_text = String::new();
     let mut existing_active_info = String::new();
     let mut existing_active_title = String::new();
@@ -4962,13 +5535,37 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             .collect();
 
         if src_node.kind == "text" {
-            let fields = extract_prompt_node_fields(&src_node);
+            let selected_ver: Option<&Value> = if let Some(ref selector) = requested_prompt_version
+            {
+                let Some(versions) = src_node
+                    .content
+                    .get("promptVersions")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                else {
+                    return api_error(StatusCode::BAD_REQUEST, "该提示词节点没有历史版本记录");
+                };
+                let idx = match find_prompt_version_index(versions, selector) {
+                    Ok(idx) => idx,
+                    Err(err) => return err.into_response(),
+                };
+                let target_ver = &versions[idx];
+                selected_prompt_version_id = target_ver
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                Some(target_ver)
+            } else {
+                active_prompt_version(&src_node)
+            };
+            let fields = extract_prompt_fields_from_version(&src_node, selected_ver);
             target_text_node = Some(src_node.clone());
             existing_active_text = fields.text.clone();
             existing_active_info = fields.information.clone();
             existing_active_title = fields.title.clone();
             existing_active_ref_selection = fields.reference_selection.clone();
-            let active_ver = active_prompt_version(&src_node);
             if prompt_text.is_empty() {
                 prompt_text = fields.text;
             }
@@ -4984,7 +5581,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
             }
             // Collect any referenceSelection assets declared on the prompt version.
             let mut ref_selection_media_ids: Vec<(String, String)> = Vec::new();
-            if let Some(assets) = active_ver
+            if let Some(assets) = selected_ver
                 .and_then(|v| v.pointer("/referenceSelection/assets"))
                 .and_then(Value::as_array)
             {
@@ -5157,7 +5754,35 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 .find(|n| n.kind == "text" && n.id == active_text_id)
                 .or_else(|| incoming_nodes.iter().copied().find(|n| n.kind == "text"));
             if let Some(text_node) = chosen_text {
-                let fields = extract_prompt_node_fields(text_node);
+                let selected_ver: Option<&Value> =
+                    if let Some(ref selector) = requested_prompt_version {
+                        let Some(versions) = text_node
+                            .content
+                            .get("promptVersions")
+                            .and_then(Value::as_array)
+                            .filter(|arr| !arr.is_empty())
+                        else {
+                            return api_error(
+                                StatusCode::BAD_REQUEST,
+                                "关联的提示词节点没有历史版本记录",
+                            );
+                        };
+                        let idx = match find_prompt_version_index(versions, selector) {
+                            Ok(idx) => idx,
+                            Err(err) => return err.into_response(),
+                        };
+                        let target_ver = &versions[idx];
+                        selected_prompt_version_id = target_ver
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        Some(target_ver)
+                    } else {
+                        active_prompt_version(text_node)
+                    };
+                let fields = extract_prompt_fields_from_version(text_node, selected_ver);
                 target_text_node = Some(text_node.clone());
                 existing_active_text = fields.text.clone();
                 existing_active_info = fields.information.clone();
@@ -5176,6 +5801,11 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 if let Some(dur) = fields.duration_seconds {
                     detected_duration = Some(dur);
                 }
+            } else if requested_prompt_version.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "未找到与生成节点相连的提示词节点，无法指定 promptVersion",
+                );
             }
             for node in incoming_nodes {
                 if let Some(mkind) = node_media_kind(node) {
@@ -5525,9 +6155,12 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    let target_lookup_id = selected_prompt_version_id
+                        .as_deref()
+                        .unwrap_or(active_id.as_str());
                     let idx = versions
                         .iter()
-                        .position(|v| v.get("id").and_then(Value::as_str) == Some(active_id.as_str()))
+                        .position(|v| v.get("id").and_then(Value::as_str) == Some(target_lookup_id))
                         .unwrap_or(versions.len() - 1);
                     target_version_id = versions[idx]
                         .get("id")
@@ -5551,6 +6184,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                             "generationOptions".to_owned(),
                             json!({ "durationSeconds": submit_input.duration_seconds.round() as i64 }),
                         );
+                        obj.remove("durationOverrideSeconds");
                     }
                 } else {
                     target_version_label = next_prompt_version_label(&versions);
@@ -5593,6 +6227,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                 }
                 content_map.insert("text".to_owned(), json!(prompt_text));
                 content_map.insert("information".to_owned(), json!(prompt_info));
+                content_map.remove("manualSavedPromptContent");
 
                 match state.core.database.update_node(UpdateNodeInput {
                     id: text_node.id.clone(),
@@ -5628,64 +6263,107 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
                         return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
                     }
                 }
-            } else if input.duration_seconds.is_some() {
+            } else {
+                let current_active_id = text_node
+                    .content
+                    .get("activePromptVersionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let mut content_map = text_node.content.as_object().cloned().unwrap_or_default();
                 let mut versions: Vec<Value> = content_map
                     .get("promptVersions")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                if !versions.is_empty() {
-                    let active_id = content_map
-                        .get("activePromptVersionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let idx = versions
+                let target_idx = (!versions.is_empty()).then(|| {
+                    let target_id = selected_prompt_version_id
+                        .as_deref()
+                        .unwrap_or(current_active_id);
+                    versions
                         .iter()
-                        .position(|v| v.get("id").and_then(Value::as_str) == Some(active_id.as_str()))
-                        .unwrap_or(versions.len() - 1);
-                    if let Some(obj) = versions[idx].as_object_mut() {
-                        let mut opts = obj
-                            .get("generationOptions")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        opts.insert(
-                            "durationSeconds".to_owned(),
-                            json!(submit_input.duration_seconds.round() as i64),
-                        );
-                        obj.insert("generationOptions".to_owned(), Value::Object(opts));
-                    }
-                    content_map.insert("promptVersions".to_owned(), Value::Array(versions));
-                    match state.core.database.update_node(UpdateNodeInput {
-                        id: text_node.id.clone(),
-                        title: None,
-                        content: Some(Value::Object(content_map)),
-                        x: None,
-                        y: None,
-                        width: None,
-                        height: None,
-                        status: None,
-                    }) {
-                        Ok(updated) => {
-                            if let Some(existing) = canvas_snapshot
-                                .nodes
-                                .iter_mut()
-                                .find(|n| n.id == updated.id)
-                            {
-                                *existing = updated.clone();
-                            }
-                            if source_node_record
-                                .as_ref()
-                                .is_some_and(|n| n.id == updated.id)
-                            {
-                                source_node_record = Some(updated.clone());
-                            }
-                            let _ = state.handle.emit("canvas://node-updated", updated);
+                        .position(|v| v.get("id").and_then(Value::as_str) == Some(target_id))
+                        .unwrap_or(versions.len() - 1)
+                });
+                let needs_activate = target_idx.is_some_and(|idx| {
+                    selected_prompt_version_id.as_deref().is_some_and(|tid| {
+                        let target_ver = &versions[idx];
+                        let target_text =
+                            target_ver.get("text").and_then(Value::as_str).unwrap_or("");
+                        let target_info = target_ver
+                            .get("information")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let top_text = text_node
+                            .content
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let top_info = text_node
+                            .content
+                            .get("information")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        current_active_id != tid
+                            || top_text != target_text
+                            || top_info != target_info
+                            || text_node.content.get("manualSavedPromptContent").is_some()
+                    })
+                });
+                if let Some(idx) = target_idx {
+                    if needs_activate || input.duration_seconds.is_some() {
+                        if needs_activate {
+                            let target_ver = versions[idx].clone();
+                            apply_selected_prompt_version_to_content(&mut content_map, &target_ver);
                         }
-                        Err(error) => {
-                            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+                        if input.duration_seconds.is_some() {
+                            if let Some(obj) = versions[idx].as_object_mut() {
+                                let mut opts = obj
+                                    .get("generationOptions")
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                opts.insert(
+                                    "durationSeconds".to_owned(),
+                                    json!(submit_input.duration_seconds.round() as i64),
+                                );
+                                obj.insert("generationOptions".to_owned(), Value::Object(opts));
+                                obj.remove("durationOverrideSeconds");
+                            }
+                            content_map.insert("promptVersions".to_owned(), Value::Array(versions));
+                            content_map.remove("manualSavedPromptContent");
+                        }
+                        match state.core.database.update_node(UpdateNodeInput {
+                            id: text_node.id.clone(),
+                            title: None,
+                            content: Some(Value::Object(content_map)),
+                            x: None,
+                            y: None,
+                            width: None,
+                            height: None,
+                            status: None,
+                        }) {
+                            Ok(updated) => {
+                                if let Some(existing) = canvas_snapshot
+                                    .nodes
+                                    .iter_mut()
+                                    .find(|n| n.id == updated.id)
+                                {
+                                    *existing = updated.clone();
+                                }
+                                if source_node_record
+                                    .as_ref()
+                                    .is_some_and(|n| n.id == updated.id)
+                                {
+                                    source_node_record = Some(updated.clone());
+                                }
+                                let _ = state.handle.emit("canvas://node-updated", updated);
+                            }
+                            Err(error) => {
+                                return api_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    error.to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -9337,6 +10015,515 @@ mod tests {
         )
         .await;
         assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn prompt_version_inspection_patching_and_historical_submit() {
+        let fake_mp4 = b"\x00\x00\x00\x18ftypmp42mock-video-payload".to_vec();
+        let (comfy_url, _prompt_calls, _cancelled, _hold_history) =
+            spawn_mock_comfy(fake_mp4).await;
+        let (root, state, app) = setup_test_env(&comfy_url);
+
+        // 1) Capabilities exposes promptVersionControl: true.
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(cap["features"]["promptVersionControl"], true);
+
+        // 2) Seed a canvas with a multi-version text node (v7 @ 13s, v8 active @ 11s, plus stale manualSavedPromptContent)
+        //    and a connected video-generation node currently set to 11s.
+        let canvas = state
+            .core
+            .database
+            .create_project("Prompt Version Rollback Canvas")
+            .unwrap()
+            .canvas;
+        let text_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas.id.clone()),
+                kind: Some("text".to_owned()),
+                title: "分镜提示词".to_owned(),
+                content: json!({
+                    "contentNode": true,
+                    "contentType": "prompt",
+                    "text": "v8 prompt text",
+                    "information": "v8 info",
+                    "activePromptVersionId": "ver-v8",
+                    "bestPromptVersionId": "",
+                    "manualSavedPromptContent": {
+                        "text": "stale manual snapshot",
+                        "activePromptVersionId": "ver-v8"
+                    },
+                    "promptVersions": [
+                        {
+                            "id": "ver-v7",
+                            "label": "v7",
+                            "title": "分镜提示词",
+                            "text": "v7 golden prompt",
+                            "information": "v7 info",
+                            "createdAt": "2026-12-01T00:00:00Z",
+                            "source": "agent",
+                            "generationOptions": { "durationSeconds": 13 },
+                            "referenceSelection": { "sceneKey": "s1", "assets": [] }
+                        },
+                        {
+                            "id": "ver-v8",
+                            "label": "v8",
+                            "title": "分镜提示词",
+                            "text": "v8 prompt text",
+                            "information": "v8 info",
+                            "createdAt": "2026-12-01T01:00:00Z",
+                            "source": "agent",
+                            "generationOptions": { "durationSeconds": 11 }
+                        }
+                    ]
+                }),
+                source: Some("agent".to_owned()),
+                request_id: Some("pv-seed-text".to_owned()),
+                x: Some(80.0),
+                y: Some(80.0),
+                width: Some(460.0),
+                height: Some(320.0),
+            })
+            .unwrap()
+            .node;
+        let gen_node = state
+            .core
+            .database
+            .create_node(CreateNodeInput {
+                canvas_id: Some(canvas.id.clone()),
+                kind: Some("video-generation".to_owned()),
+                title: "视频生成".to_owned(),
+                content: json!({
+                    "generationMode": "reference-to-video",
+                    "generationChannel": "local",
+                    "generationDuration": 11,
+                    "generationAspectRatio": "16:9",
+                    "seedMode": "random",
+                    "generationSeed": ""
+                }),
+                source: Some("agent".to_owned()),
+                request_id: Some("pv-seed-gen".to_owned()),
+                x: Some(600.0),
+                y: Some(80.0),
+                width: Some(460.0),
+                height: Some(840.0),
+            })
+            .unwrap()
+            .node;
+        state
+            .core
+            .database
+            .create_edge(CreateEdgeInput {
+                canvas_id: Some(canvas.id.clone()),
+                source_node_id: text_node.id.clone(),
+                target_node_id: gen_node.id.clone(),
+                kind: Some("input".to_owned()),
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        // 3) GET /v1/agent/nodes/{id} returns full promptVersions; list omits them unless includeVersions=true.
+        let (lookup_status, lookup_body) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/nodes/{}", text_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lookup_status, StatusCode::OK);
+        assert_eq!(lookup_body["node"]["activeVersionLabel"], "v8");
+        assert_eq!(lookup_body["node"]["durationSeconds"], 11.0);
+        assert_eq!(lookup_body["node"]["versionLabels"], json!(["v7", "v8"]));
+        assert_eq!(lookup_body["node"]["promptVersions"].as_array().unwrap().len(), 2);
+        assert_eq!(lookup_body["node"]["promptVersions"][0]["durationSeconds"], 13.0);
+        assert_eq!(lookup_body["node"]["promptVersions"][1]["isActive"], true);
+
+        let (list_default_status, list_default) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/agent/canvases/{}/nodes?kind=text", canvas.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list_default_status, StatusCode::OK);
+        assert!(list_default["nodes"][0].get("promptVersions").is_none());
+        assert_eq!(list_default["nodes"][0]["versionLabels"], json!(["v7", "v8"]));
+
+        let (list_ver_status, list_ver) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/v1/agent/canvases/{}/nodes?kind=text&includeVersions=true",
+                            canvas.id
+                        ))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list_ver_status, StatusCode::OK);
+        assert_eq!(list_ver["nodes"][0]["promptVersions"].as_array().unwrap().len(), 2);
+
+        // 4) PATCH text node directly to v7 + star v7 -> updates active version, clears manualSavedPromptContent,
+        //    and auto-syncs downstream generator duration to 13s without triggering generation.
+        let (patch_v7_status, patch_v7) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, text_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "activePromptVersion": "v7",
+                                "bestPromptVersion": "7"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(patch_v7_status, StatusCode::OK, "body={patch_v7}");
+        assert_eq!(patch_v7["node"]["content"]["activePromptVersionId"], "ver-v7");
+        assert_eq!(patch_v7["node"]["content"]["bestPromptVersionId"], "ver-v7");
+        assert_eq!(patch_v7["node"]["content"]["text"], "v7 golden prompt");
+        assert_eq!(patch_v7["node"]["content"]["information"], "v7 info");
+        assert!(patch_v7["node"]["content"].get("manualSavedPromptContent").is_none());
+        assert_eq!(patch_v7["summary"]["activeVersionLabel"], "v7");
+        assert_eq!(patch_v7["summary"]["bestVersionLabel"], "v7");
+        assert_eq!(patch_v7["syncedGeneratorNodeIds"], json!([gen_node.id]));
+
+        let after_patch_gen = state
+            .core
+            .database
+            .get_node_in_canvas(&canvas.id, &gen_node.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_patch_gen.content["generationDuration"], 13);
+
+        // Switching to v8 with syncDownstreamDuration=false leaves generator duration at 13,
+        // and clearBestPromptVersion=true clears the star.
+        let (patch_v8_status, patch_v8) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, text_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "activePromptVersion": "ver-v8",
+                                "clearBestPromptVersion": true,
+                                "syncDownstreamDuration": false
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(patch_v8_status, StatusCode::OK, "body={patch_v8}");
+        assert_eq!(patch_v8["node"]["content"]["activePromptVersionId"], "ver-v8");
+        assert_eq!(patch_v8["node"]["content"]["bestPromptVersionId"], "");
+        assert_eq!(patch_v8["syncedGeneratorNodeIds"], json!([]));
+        let still_13_gen = state
+            .core
+            .database
+            .get_node_in_canvas(&canvas.id, &gen_node.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_13_gen.content["generationDuration"], 13);
+
+        // PATCH errors: missing version -> 404; prompt field on generator -> 400; conflicting best flags -> 400.
+        let (miss_ver_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, text_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "activePromptVersion": "v99" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(miss_ver_status, StatusCode::NOT_FOUND);
+
+        let (wrong_kind_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "activePromptVersion": "v7" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(wrong_kind_status, StatusCode::BAD_REQUEST);
+
+        let (conflict_best_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, text_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "bestPromptVersion": "v7",
+                                "clearBestPromptVersion": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(conflict_best_status, StatusCode::BAD_REQUEST);
+
+        // 5) PATCH generator directly: update duration, aspectRatio, seedMode, seed; invalid duration -> 400.
+        let (patch_gen_status, patch_gen) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "durationSeconds": 11,
+                                "aspectRatio": "9:16",
+                                "seedMode": "fixed",
+                                "seed": "42"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(patch_gen_status, StatusCode::OK, "body={patch_gen}");
+        assert_eq!(patch_gen["node"]["content"]["generationDuration"], 11);
+        assert_eq!(patch_gen["node"]["content"]["generationAspectRatio"], "9:16");
+        assert_eq!(patch_gen["node"]["content"]["seedMode"], "fixed");
+        assert_eq!(patch_gen["node"]["content"]["generationSeed"], "42");
+
+        let (bad_dur_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/v1/agent/canvases/{}/nodes/{}", canvas.id, gen_node.id))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "durationSeconds": 25 }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bad_dur_status, StatusCode::BAD_REQUEST);
+
+        // 6) Submit job via sourceNodeId = gen_node.id with promptVersion: "v7":
+        //    currently text is at v8 and gen is at 11s. Should switch text back to v7 without creating v9,
+        //    override duration to v7's 13s, update gen to 13s, and run with v7.
+        let (sub_v7_status, sub_v7) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "pv-submit-v7",
+                                "canvasId": canvas.id,
+                                "sourceNodeId": gen_node.id,
+                                "promptVersion": "v7",
+                                "preset": "测试快速预设"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sub_v7_status, StatusCode::ACCEPTED, "body={sub_v7}");
+        assert_eq!(sub_v7["job"]["promptVersionId"], "ver-v7");
+        assert_eq!(sub_v7["job"]["promptVersionLabel"], "v7");
+        assert_eq!(sub_v7["job"]["durationSeconds"], 13.0);
+
+        let text_after_v7 = state
+            .core
+            .database
+            .get_node_in_canvas(&canvas.id, &text_node.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text_after_v7.content["activePromptVersionId"], "ver-v7");
+        assert_eq!(text_after_v7.content["text"], "v7 golden prompt");
+        assert_eq!(text_after_v7.content["promptVersions"].as_array().unwrap().len(), 2);
+
+        let gen_after_v7 = state
+            .core
+            .database
+            .get_node_in_canvas(&canvas.id, &gen_node.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen_after_v7.content["generationDuration"].as_f64(), Some(13.0));
+
+        // 7) Submit job via sourceNodeId = text_node.id with promptVersion: "v8" + promptVersionAction: "none":
+        //    runs with v8's 11s without switching text node's activePromptVersionId away from v7.
+        let (sub_v8_none_status, sub_v8_none) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "pv-submit-v8-none",
+                                "canvasId": canvas.id,
+                                "sourceNodeId": text_node.id,
+                                "promptVersion": "v8",
+                                "promptVersionAction": "none",
+                                "preset": "测试快速预设"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sub_v8_none_status, StatusCode::ACCEPTED, "body={sub_v8_none}");
+        assert_eq!(sub_v8_none["job"]["promptVersionId"], "ver-v8");
+        assert_eq!(sub_v8_none["job"]["promptVersionLabel"], "v8");
+        assert_eq!(sub_v8_none["job"]["durationSeconds"], 11.0);
+
+        let text_still_v7 = state
+            .core
+            .database
+            .get_node_in_canvas(&canvas.id, &text_node.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text_still_v7.content["activePromptVersionId"], "ver-v7");
+
+        // 8) Submit errors: nonexistent promptVersion -> 404; standalone + promptVersion -> 400.
+        let (sub_miss_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "pv-submit-miss",
+                                "canvasId": canvas.id,
+                                "sourceNodeId": text_node.id,
+                                "promptVersion": "v99",
+                                "preset": "测试快速预设"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sub_miss_status, StatusCode::NOT_FOUND);
+
+        let (sub_standalone_status, _) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/agent/jobs")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "requestId": "pv-submit-standalone",
+                                "canvasId": canvas.id,
+                                "prompt": "Standalone prompt",
+                                "promptVersion": "v7",
+                                "preset": "测试快速预设"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(sub_standalone_status, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(root);
     }

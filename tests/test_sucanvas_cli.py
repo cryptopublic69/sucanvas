@@ -275,9 +275,11 @@ def make_handler(state: MockState):
                 return
             length = int(self.headers.get("Content-Length", "0"))
             data = json.loads(self.rfile.read(length).decode("utf-8"))
-            if self.path == "/v1/agent/canvases/canvas%3A1/nodes/node%3Aold":
+            prefix = "/v1/agent/canvases/canvas%3A1/nodes/"
+            if self.path.startswith(prefix) and "/" not in self.path[len(prefix) :]:
+                node_id = self.path[len(prefix) :].replace("%3A", ":")
                 state.requests.append(("PATCH", self.path, data))
-                self._send_json(200, {"ok": True, "node": {"id": "node:old", **data}})
+                self._send_json(200, {"ok": True, "node": {"id": node_id, **data}})
             else:
                 self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -844,6 +846,136 @@ class TestSucanvasCli(unittest.TestCase):
         bad_loc = run_cli(["locate", "--node-id", "n/a"], self.env)
         self.assertNotEqual(bad_loc.returncode, 0)
         self.assertIn("n/a", bad_loc.stderr)
+
+    def test_prompt_version_control_and_generator_patch_cli(self) -> None:
+        run_cli(
+            [
+                "config",
+                "init",
+                "--base-url",
+                self.base_url,
+                "--token",
+                self.state.token,
+                "--download-dir",
+                str(self.dl_dir),
+            ],
+            self.env,
+        )
+
+        # nodes --include-versions
+        n_res = run_cli(
+            ["nodes", "--canvas-id", "canvas:1", "--kind", "text", "--include-versions"],
+            self.env,
+        )
+        self.assertEqual(n_res.returncode, 0, n_res.stderr)
+        self.assertIn("includeVersions=true", self.state.requests[-1][1])
+
+        # update-node switching active & best prompt version with --no-sync-duration
+        u_txt = run_cli(
+            [
+                "update-node",
+                "--canvas-id",
+                "canvas:1",
+                "--node-id",
+                "node:text-1",
+                "--active-version",
+                "v7",
+                "--best-version",
+                "v7",
+                "--no-sync-duration",
+            ],
+            self.env,
+        )
+        self.assertEqual(u_txt.returncode, 0, u_txt.stderr)
+        self.assertEqual(
+            self.state.requests[-1],
+            (
+                "PATCH",
+                "/v1/agent/canvases/canvas%3A1/nodes/node%3Atext-1",
+                {
+                    "activePromptVersion": "v7",
+                    "bestPromptVersion": "v7",
+                    "syncDownstreamDuration": False,
+                },
+            ),
+        )
+
+        # update-node --clear-best-version
+        u_clr = run_cli(
+            [
+                "update-node",
+                "--canvas-id",
+                "canvas:1",
+                "--node-id",
+                "node:text-1",
+                "--clear-best-version",
+            ],
+            self.env,
+        )
+        self.assertEqual(u_clr.returncode, 0, u_clr.stderr)
+        self.assertEqual(self.state.requests[-1][2], {"clearBestPromptVersion": True})
+
+        # update-node on video-generation node parameters
+        u_gen = run_cli(
+            [
+                "update-node",
+                "--canvas-id",
+                "canvas:1",
+                "--node-id",
+                "node:gen1",
+                "--duration",
+                "13",
+                "--aspect-ratio",
+                "16:9",
+                "--seed-mode",
+                "fixed",
+                "--seed",
+                "42",
+            ],
+            self.env,
+        )
+        self.assertEqual(u_gen.returncode, 0, u_gen.stderr)
+        self.assertEqual(
+            self.state.requests[-1],
+            (
+                "PATCH",
+                "/v1/agent/canvases/canvas%3A1/nodes/node%3Agen1",
+                {
+                    "durationSeconds": 13.0,
+                    "aspectRatio": "16:9",
+                    "seedMode": "fixed",
+                    "seed": "42",
+                },
+            ),
+        )
+
+        # submit --source-node-id --prompt-version v7
+        sub_v7 = run_cli(
+            [
+                "submit",
+                "--canvas-id",
+                "canvas:1",
+                "--source-node-id",
+                "node:text-1",
+                "--prompt-version",
+                "v7",
+                "--request-id",
+                "req-v7",
+            ],
+            self.env,
+        )
+        self.assertEqual(sub_v7.returncode, 0, sub_v7.stderr)
+        self.assertEqual(self.state.last_submit["mode"], "node")
+        self.assertEqual(self.state.last_submit["sourceNodeId"], "node:text-1")
+        self.assertEqual(self.state.last_submit["promptVersion"], "v7")
+
+        # submit --prompt-version without --source-node-id fails cleanly
+        bad_sub = run_cli(
+            ["submit", "--canvas-id", "canvas:1", "--prompt", "hi", "--prompt-version", "v7"],
+            self.env,
+        )
+        self.assertNotEqual(bad_sub.returncode, 0)
+        self.assertIn("--source-node-id", bad_sub.stderr)
 
 
 if __name__ == "__main__":
