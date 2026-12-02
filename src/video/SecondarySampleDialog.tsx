@@ -33,11 +33,14 @@ export function SecondarySampleDialog({
             }}
             onMouseDown={(event) => event.stopPropagation()}
           >
-            <div className="project-dialog-icon"><Sparkles size={21} /></div>
-            <div>
-              <h2>调整2采参数</h2>
-              <p>默认使用“{secondarySampleDraft.previewTitle}”当前可用的2采设置，只覆盖下列项目。</p>
+            <div className="video-regeneration-dialog-header">
+              <div className="project-dialog-icon"><Sparkles size={21} /></div>
+              <div>
+                <h2>调整2采参数</h2>
+                <p>默认使用“{secondarySampleDraft.previewTitle}”当前可用的2采设置，只覆盖下列项目。</p>
+              </div>
             </div>
+            <div className="video-regeneration-dialog-body">
             <div className="video-regeneration-fields">
               <label>
                 Seed
@@ -175,6 +178,7 @@ export function SecondarySampleDialog({
             <p className="video-regeneration-note">
               Seed 默认保持原视频数值，点击色子才会随机更换。2采 LoRA 强度为 0 时不使用 LoRA，其余提示词、素材、模型及 LoRA 文件保持原2采逻辑。
             </p>
+            </div>
             <div className="project-dialog-actions">
               <button type="button" className="dialog-cancel" onClick={() => setSecondarySampleDraft(null)}>
                 取消

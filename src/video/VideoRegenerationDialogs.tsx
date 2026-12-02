@@ -165,29 +165,32 @@ export function VideoRegenerationDialogs({
             }}
             onMouseDown={(event) => event.stopPropagation()}
           >
-            <div className="project-dialog-icon">{videoRegenerationDraft.presetEditor ? <Settings size={21} /> : <RotateCcw size={21} />}</div>
-            <div>
-              <div className="video-preset-editor-title">
-                <h2>{videoRegenerationDraft.presetEditor
-                  ? (colabProfile ? `Colab 方案编辑 · ${COLAB_PROFILE_LABELS[colabProfile]}` : "预设编辑")
-                  : "视频生成"}</h2>
-                {!videoRegenerationDraft.presetEditor && <>
-                  <button type="button" className="video-regeneration-header-notes"
-                    onClick={() => setVideoRegenerationInformationOpen(true)} title="修改本次生成使用的提示词">
-                    <Pencil size={14} />修改提示词
-                  </button>
-                  <button type="submit" className="primary-button video-regeneration-header-generate"><RotateCcw size={13} />生成</button>
-                </>}
-                {videoRegenerationDraft.presetEditor && <button type="button" className="video-details-toggle" aria-label="关闭预设编辑" title="关闭" onClick={() => setVideoRegenerationDraft(null)}><X size={18} /></button>}
+            <div className="video-regeneration-dialog-header">
+              <div className="project-dialog-icon">{videoRegenerationDraft.presetEditor ? <Settings size={21} /> : <RotateCcw size={21} />}</div>
+              <div>
+                <div className="video-preset-editor-title">
+                  <h2>{videoRegenerationDraft.presetEditor
+                    ? (colabProfile ? `Colab 方案编辑 · ${COLAB_PROFILE_LABELS[colabProfile]}` : "预设编辑")
+                    : "视频生成"}</h2>
+                  {!videoRegenerationDraft.presetEditor && <>
+                    <button type="button" className="video-regeneration-header-notes"
+                      onClick={() => setVideoRegenerationInformationOpen(true)} title="修改本次生成使用的提示词">
+                      <Pencil size={14} />修改提示词
+                    </button>
+                    <button type="submit" className="primary-button video-regeneration-header-generate"><RotateCcw size={13} />生成</button>
+                  </>}
+                  {videoRegenerationDraft.presetEditor && <button type="button" className="video-details-toggle" aria-label="关闭预设编辑" title="关闭" onClick={() => setVideoRegenerationDraft(null)}><X size={18} /></button>}
+                </div>
+                <p>{videoRegenerationDraft.presetEditor
+                  ? (colabProfile
+                    ? `编辑并保存 Colab（${COLAB_PROFILE_LABELS[colabProfile]}）专属生成方案，与本地预设完全隔离。`
+                    : "编辑并保存共用参数预设，供视频生成节点和 Alt＋重新生成使用。")
+                  : videoRegenerationDraft.generatorId ? "使用当前节点的提示词与参数，调整后点击生成。" : videoRegenerationDraft.useSnapshotSettings
+                  ? `正在使用“${videoRegenerationDraft.previewTitle}”生成时记录的参数、提示词与 Seed，不套用已保存设置。`
+                  : `提示词与 Seed 来自“${videoRegenerationDraft.previewTitle}”；参数优先套用默认预设，未设默认时使用生成快照。`}</p>
               </div>
-              <p>{videoRegenerationDraft.presetEditor
-                ? (colabProfile
-                  ? `编辑并保存 Colab（${COLAB_PROFILE_LABELS[colabProfile]}）专属生成方案，与本地预设完全隔离。`
-                  : "编辑并保存共用参数预设，供视频生成节点和 Alt＋重新生成使用。")
-                : videoRegenerationDraft.generatorId ? "使用当前节点的提示词与参数，调整后点击生成。" : videoRegenerationDraft.useSnapshotSettings
-                ? `正在使用“${videoRegenerationDraft.previewTitle}”生成时记录的参数、提示词与 Seed，不套用已保存设置。`
-                : `提示词与 Seed 来自“${videoRegenerationDraft.previewTitle}”；参数优先套用默认预设，未设默认时使用生成快照。`}</p>
             </div>
+            <div className="video-regeneration-dialog-body">
             <section className="video-regeneration-presets" aria-label="重新生成参数预设">
               <div className="video-regeneration-presets-header">
                 <h3>参数预设</h3>
@@ -530,6 +533,7 @@ export function VideoRegenerationDialogs({
             </div>
                 </div>
               </section>
+            </div>
             </div>
 
           </form>

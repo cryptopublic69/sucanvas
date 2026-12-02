@@ -6874,6 +6874,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
           </span>
         </div>
       </header>
+      <div className="generated-video-info-body">
       <section className="generated-video-info-summary">
         {nodeIdSummaryRow}
         {isImage && (
@@ -7035,6 +7036,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
           </>
         )}
       </section>
+      </div>
     </aside>,
     document.body,
   );
@@ -8674,6 +8676,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                     </button>
                   )}
                 </header>
+                <div className="generated-video-info-body">
                 <section className="generated-video-info-summary">
                   {nodeIdSummaryRow}
                   {generatedVideoSnapshot ? (
@@ -8858,6 +8861,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                     </section>
                   </>
                 )}
+                </div>
               </aside>,
               document.body,
             )}
@@ -9084,6 +9088,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                       </button>
                     )}
                   </header>
+                  <div className="generated-video-info-body">
                   <section className="generated-video-info-summary">
                     {nodeIdSummaryRow}
                     <div className="generated-image-material-note">
@@ -9196,6 +9201,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                       </section>
                     </>
                   )}
+                  </div>
                 </aside>,
                 document.body,
               )}

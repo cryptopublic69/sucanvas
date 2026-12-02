@@ -26,8 +26,11 @@ export function VideoUpscaleDialog({ draft, setDraft, modules, submit }: {
     <div className="project-dialog-backdrop" onMouseDown={() => setDraft(null)}>
       <form className="project-dialog video-regeneration-dialog video-upscale-dialog" onMouseDown={(event) => event.stopPropagation()}
         onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <div className="project-dialog-icon"><Sparkles size={21} /></div>
-        <div className="video-upscale-dialog-heading"><h2>视频超分参数</h2><p>对“{draft.previewTitle}”执行超分，本次参数不修改工作流默认值。</p></div>
+        <div className="video-regeneration-dialog-header">
+          <div className="project-dialog-icon"><Sparkles size={21} /></div>
+          <div className="video-upscale-dialog-heading"><h2>视频超分参数</h2><p>对“{draft.previewTitle}”执行超分，本次参数不修改工作流默认值。</p></div>
+        </div>
+        <div className="video-regeneration-dialog-body">
         {selected?.uiSchema.groups.map((group) => <section key={group.id}>
           <div className="video-regeneration-fields">
             {group.fields.map((field, index) => <label key={field.key}>{field.label}
@@ -38,6 +41,7 @@ export function VideoUpscaleDialog({ draft, setDraft, modules, submit }: {
           </div>
           {group.note && <p className="video-regeneration-note">{group.note}</p>}
         </section>)}
+        </div>
         <div className="project-dialog-actions">
           <button type="button" className="dialog-cancel" onClick={() => setDraft(null)}>取消</button>
           <button type="submit" className="primary-button" disabled={!selected}><Sparkles size={13} />开始超分</button>

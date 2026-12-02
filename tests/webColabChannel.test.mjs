@@ -582,6 +582,25 @@ test("video regeneration dialog exposes local/colab channel switch and preserves
   const colabCss = await readFile(new URL("../src/colab/colab.css", import.meta.url), "utf8");
   assert.match(colabCss, /\.project-dialog\s+\.video-regeneration-sampling-grid\s*>\s*label\s*\{[^}]*grid-column:\s*auto;[^}]*margin:\s*0;[^}]*\}/);
 
+  const secondarySource = await readFile(new URL("../src/video/SecondarySampleDialog.tsx", import.meta.url), "utf8");
+  const upscaleSource = await readFile(new URL("../src/video/VideoUpscaleDialog.tsx", import.meta.url), "utf8");
+  for (const [name, src] of [
+    ["VideoRegenerationDialogs.tsx", dialogSource],
+    ["SecondarySampleDialog.tsx", secondarySource],
+    ["VideoUpscaleDialog.tsx", upscaleSource],
+  ]) {
+    assert.match(src, /video-regeneration-dialog-header/, `${name} header`);
+    assert.match(src, /video-regeneration-dialog-body/, `${name} body`);
+  }
+
+  const appCss = await readFile(new URL("../src/App.css", import.meta.url), "utf8");
+  assert.match(appCss, /\.video-regeneration-dialog\s*\{[^}]*overflow:\s*hidden;/);
+  assert.match(appCss, /\.video-regeneration-dialog-body\s*\{[^}]*overflow-y:\s*auto;/);
+  assert.doesNotMatch(appCss, /\.video-regeneration-dialog\s*\{[^}]*scrollbar-gutter:\s*stable/);
+  assert.match(appCss, /\.generated-video-info-panel\s*\{[^}]*overflow:\s*hidden;/);
+  assert.match(appCss, /\.generated-video-info-body\s*\{[^}]*overflow-y:\s*auto;/);
+  assert.match(appCss, /@supports not selector\(::-webkit-scrollbar\)\s*\{[\s\S]*scrollbar-width:\s*thin;/);
+
   const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(appSource, /channel:\s*snapshotOverride\?\.channel\s*\?\?\s*currentGeneratorSnapshot\.channel/);
   assert.match(appSource, /const isColabSubmission = colab\.enabled && Boolean\(draft\.colabProfile\);/);
