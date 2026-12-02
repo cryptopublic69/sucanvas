@@ -32,7 +32,9 @@
 .colab-sampler-row .settings-custom-select-menu { min-width: 100%; width: max-content; max-width: 260px; max-height: 280px; }
 .video-sampler-scheduler-row .settings-custom-select-menu > button,
 .colab-sampler-row .settings-custom-select-menu > button { font-size: calc(12px + var(--ui-font-adjust)); }
-.video-regeneration-sampling-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; }
+.video-regeneration-sampling-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; min-width: 0; }
+.project-dialog .video-regeneration-sampling-grid > label { grid-column: auto; min-width: 0; margin: 0; }
+@media (max-width: 480px) { .video-regeneration-sampling-grid { grid-template-columns: minmax(0, 1fr); } }
 .colab-sampler-row .settings-custom-select-toggle { height: 33px; gap: 4px; padding: 0 7px 0 8px; color: #d8d3ff; background: #1c1a2c; border-color: #4e477e; border-radius: 7px; font-size: calc(12.5px + var(--ui-font-adjust)); }
 .colab-sampler-row .settings-custom-select-toggle:hover,
 .colab-sampler-row .settings-custom-select-toggle[aria-expanded="true"] { background: #292541; border-color: #655c9e; box-shadow: none; }

@@ -557,7 +557,8 @@ test("colab sampler and scheduler default to euler + beta, list full options, ba
 
   const fallbackOpts = colabSamplerSelectOptions([], "custom_sampler");
   assert.equal(fallbackOpts[0].value, "euler");
-  assert.equal(fallbackOpts[0].label, "euler（默认）");
+  assert.equal(fallbackOpts[0].label, "euler");
+  assert.equal(fallbackOpts.some((opt) => opt.label.includes("默认")), false);
   assert.ok(fallbackOpts.some((opt) => opt.value === "res_2m"));
   assert.ok(fallbackOpts.some((opt) => opt.value === "custom_sampler"));
 
@@ -566,7 +567,8 @@ test("colab sampler and scheduler default to euler + beta, list full options, ba
 
   const schedulerFallback = colabSchedulerSelectOptions([], "custom_sched");
   assert.equal(schedulerFallback[0].value, "beta");
-  assert.equal(schedulerFallback[0].label, "beta（默认）");
+  assert.equal(schedulerFallback[0].label, "beta");
+  assert.equal(schedulerFallback.some((opt) => opt.label.includes("默认")), false);
   assert.ok(schedulerFallback.some((opt) => opt.value === "FlowMatchEulerDiscreteScheduler"));
   assert.ok(schedulerFallback.some((opt) => opt.value === "custom_sched"));
 });
@@ -576,6 +578,9 @@ test("video regeneration dialog exposes local/colab channel switch and preserves
   assert.match(dialogSource, /video-regeneration-channel-switch/);
   assert.match(dialogSource, /selectChannel\("colab"\)/);
   assert.match(dialogSource, /selectChannel\("local"\)/);
+
+  const colabCss = await readFile(new URL("../src/colab/colab.css", import.meta.url), "utf8");
+  assert.match(colabCss, /\.project-dialog\s+\.video-regeneration-sampling-grid\s*>\s*label\s*\{[^}]*grid-column:\s*auto;[^}]*margin:\s*0;[^}]*\}/);
 
   const appSource = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(appSource, /channel:\s*snapshotOverride\?\.channel\s*\?\?\s*currentGeneratorSnapshot\.channel/);

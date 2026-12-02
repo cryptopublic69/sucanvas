@@ -208,7 +208,7 @@ export function ColabSamplerRow({
         value={normalized}
         options={colabSamplerSelectOptions(colab?.samplerOptions, normalized)}
         ariaLabel="Colab 采样器"
-        title="Colab 1采工作流采样器（默认 euler，可随 Colab 专属预设保存）"
+        title={`KSamplerSelect：${normalized}`}
         onChange={onChange}
       />
     </div>

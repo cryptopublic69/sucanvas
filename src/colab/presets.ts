@@ -198,7 +198,7 @@ function buildOrderedSamplingOptions(
   pushUnique(current);
   return ordered.map((item) => ({
     value: item,
-    label: item === defaultValue ? `${item}（默认）` : item,
+    label: item,
   }));
 }
 
