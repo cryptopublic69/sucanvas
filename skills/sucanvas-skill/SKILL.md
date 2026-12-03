@@ -122,27 +122,29 @@ python3 scripts/sucanvas.py capabilities
     --request-id "stable-jimeng-req-1"
   ```
 
-### 4. Verify reference wiring (default stop here; wait on-demand only)
+### 4. Verify reference wiring & post-submit tracking (split by channel)
 Immediately after `submit`, verify that the target `video-generation` node actually received every reference `input` edge (do not rely on `202 Accepted` or `generationMode` alone):
 
 ```bash
 python3 scripts/sucanvas.py nodes --canvas-id "<canvasId>" --kind video-generation
 ```
 
-Confirm `incomingNodeIds` on `generatorNodeId` contains the prompt `text` node AND every `node:...` reference media ID in order. **Default stop point**: once `submit` returns `202 Accepted` and `incomingNodeIds` wiring is verified, **immediately stop and report `canvasId`, `jobId`, `presetName`, `generatorNodeId`, and `placeholderNodeId` (which becomes the final output node ID)** — do **not** run `wait`, do **not** download the MP4 locally, and do **not** evaluate the rendered video unless the user explicitly requests waiting, video evaluation, local download, post-processing, or multi-round autonomous iteration.
-
-Only when a post-completion action was requested (evaluation, download, stitching, frame export, or authorized multi-round iteration), poll with `wait` or `status`:
+Confirm `incomingNodeIds` on `generatorNodeId` contains the prompt `text` node AND every `node:...` reference media ID in order.
+- **Local / Colab MiniMax H3 (`local`, `colab`) — default stop point**: once `submit` returns `202 Accepted` and `incomingNodeIds` wiring is verified, **immediately stop and report `canvasId`, `jobId`, `presetName`, `generatorNodeId`, and `placeholderNodeId` (which becomes the final output node ID)** — do **not** run `wait`, do **not** download the MP4 locally, and do **not** evaluate the rendered video unless the user explicitly requests waiting, video evaluation, local download, post-processing, or multi-round autonomous iteration.
+- **External cloud platforms (`jimeng-cn`, `dreamina-jp`, `libtv`, `lovart`) — mandatory background tracking**: immediately after `submit` + `incomingNodeIds` wiring verification, **always track the job to terminal state (`succeeded` / `failed`)** via background `wait` (reactive notification, never a manual polling loop):
 
 ```bash
-python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 5
+python3 scripts/sucanvas.py wait --job-id "<jobId>" --timeout 900 --poll 15
 ```
+
+Report immediately when it finishes (with `outputNodeIds`, elapsed time, and `costCredits`) or fails (platform moderation rejection or `code=service.1/2`). After `succeeded`, still **do not** download `.mp4` locally or run video QA unless explicitly requested.
 
 - **Never resubmit `submit` after a `wait` timeout** (exit code `2`). Keep polling `status` / `wait` with the same `jobId`.
 - If you must retry an uncertain `submit` network failure, reuse the **exact same `--request-id`** so the server deduplicates it.
 - **Large 2K PNG pre-compression for external `jimeng-cn` / `dreamina-jp` jobs**: Seedream/2K PNG plates are often `3.5–4.5 MB` each (with XMP `iTXt` chunks) and can trigger Windows-side upload stalls/timeouts (`code=cli.upload_state_unknown`) when forwarded by `dreamina-canvas.exe`. Before uploading `> 2 MB` reference PNGs for external Seedance jobs, save a clean pixel-identical `JPEG` copy (`quality=95, subsampling=0`, stripping metadata — typically `~0.8–1.0 MB`, ~75–80% smaller) and upload that JPG via `upload --create-node`. (Pure format re-encoding of an already user-approved image does not modify visual content.)
 - **Safe recovery on `code=service.2` or `code=cli.upload_state_unknown` (zero double-billing)**:
   1. Never blindly resubmit. First verify **all 3 zero-charge guards**: `job.costCredits` is `null`, `job.quoteSummary` is `null`, and (when local `dreamina-canvas` is available) `node ls --type video` confirms no new video node was created on the remote project.
-  2. If `replace-asset` + `standalone` + `--provider-mode auto` returned `service.2`, switch to fresh `upload --create-node` (using lightweight `q=95` JPGs) + `set-inputs` + `--source-node-id` (`node` mode) + explicit `--provider-mode m2v` (still omitting `--preset` and `--sound`/`--no-sound` when `supportsAudioToggle: false`).
+  2. If `replace-asset` + `standalone` + `--provider-mode auto` returned `service.2`, switch to fresh `upload --create-node` (using lightweight `q=95` JPGs) + `set-inputs` + `--source-node-id` (`node` mode) + explicit `--provider-mode m2v` (still omitting `--preset` and `--sound`/`--no-sound` when `supportsAudioToggle: false`). For external `jimeng-cn` / `dreamina-jp` reference image swaps, prefer fresh `upload --create-node` + `set-inputs` over `replace-asset` to avoid `code=service.2`.
 - **Safe recovery on `code=service.1` (temporary provider blip)**:
   1. First verify `status: "failed"`, `costCredits: null`, `quoteSummary: null`, and query `capabilities` to confirm the target provider still reports `ready: true, loggedIn: true`.
   2. Delete the failed empty `generationPlaceholder` node (`delete-node --canvas-id <id> --node-id <placeholderNodeId>`) so the canvas stays tidy.
@@ -171,7 +173,7 @@ When updating a reference image/audio/video to a revised V2 asset across existin
    (or `nodes --canvas-id "<canvasId>" --kind video-generation`) and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
 
 ### 6. Download completed videos locally & verify effective preset (on-demand only)
-> **Default policy**: Skip both `wait` and `download` by default — stop immediately after `submit` + `incomingNodeIds` wiring verification and report `canvasId`, `jobId`, `generatorNodeId`, and `placeholderNodeId` so the user can watch directly in SuCanvas Web (and trace back by `jobId` or `nodeId` later if needed). Only run `wait` / `download` when the user explicitly requests video evaluation, local download, post-processing/frame-export, or multi-round autonomous iteration.
+> **Default policy**: Never auto-download MP4s locally by default. For `local`/`colab` H3 jobs, stop immediately after `submit` + `incomingNodeIds` verification (no `wait`, no `download`); for external cloud platform CLI jobs (`jimeng-cn`, `dreamina-jp`, `libtv`, `lovart`), track to terminal state with `wait` first, then stop without downloading. Only run `download` when the user explicitly requests video evaluation, local download, post-processing/frame-export, or multi-round autonomous iteration.
 ```bash
 python3 scripts/sucanvas.py download --job-id "<jobId>"
 ```
