@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 
 
 CLI_PATH = (
@@ -30,6 +31,8 @@ class MockState:
         self.poll_counts: dict[str, int] = {}
         self.finish_after_polls = 2
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42cli-test-video"
+        self.image_bytes = b"\xff\xd8\xff\xe0CLI-TEST-JPG"
+        self.node_download_enabled = True
 
 
 def make_handler(state: MockState):
@@ -54,6 +57,7 @@ def make_handler(state: MockState):
         def do_GET(self) -> None:
             if not self._check_auth():
                 return
+            unquoted_path = urllib.parse.unquote(self.path.split("?", 1)[0])
             if self.path == "/v1/agent/capabilities":
                 self._send_json(
                     200,
@@ -62,6 +66,7 @@ def make_handler(state: MockState):
                         "features": {
                             "nodeLookup": True,
                             "nodeLocate": True,
+                            "nodeDownload": state.node_download_enabled,
                         },
                         "presets": {
                             "local": {
@@ -71,20 +76,86 @@ def make_handler(state: MockState):
                         },
                     },
                 )
-            elif self.path.startswith("/v1/agent/nodes/"):
+            elif unquoted_path in (
+                "/v1/agent/nodes/node:upscale-1/asset",
+                "/v1/agent/canvases/canvas:1/nodes/node:upscale-1/asset",
+            ):
+                state.requests.append(("GET", self.path, {}))
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(state.video_bytes)))
+                self.end_headers()
+                self.wfile.write(state.video_bytes)
+            elif unquoted_path in (
+                "/v1/agent/nodes/node:img-ref/asset",
+                "/v1/agent/canvases/canvas:1/nodes/node:img-ref/asset",
+            ):
+                state.requests.append(("GET", self.path, {}))
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(state.image_bytes)))
+                self.end_headers()
+                self.wfile.write(state.image_bytes)
+            elif self.path.startswith("/v1/agent/nodes/") and not unquoted_path.endswith("/asset"):
                 raw_id = self.path.split("/v1/agent/nodes/", 1)[1].split("?", 1)[0]
                 node_id = urllib.parse.unquote(raw_id) if "urllib" in globals() else raw_id.replace("%3A", ":")
                 if not node_id or node_id.lower() == "n/a":
                     self._send_json(400, {"ok": False, "error": "invalid nodeId"})
                     return
                 state.requests.append(("GET", self.path, {}))
+                node_fixtures = {
+                    "node:upscale-1": {
+                        "id": "node:upscale-1",
+                        "canvasId": "canvas:1",
+                        "kind": "generated-video",
+                        "title": "超分预览",
+                        "status": "idle",
+                        "originalName": "Starlight_00025_.mp4",
+                        "assetPath": "sucanvas-output://video\\Starlight\\Starlight_00025_.mp4",
+                        "sourceGeneratorId": "node:gen1",
+                        "generationPlaceholder": False,
+                        "downloadUrl": "/v1/agent/nodes/node:upscale-1/asset",
+                    },
+                    "node:img-ref": {
+                        "id": "node:img-ref",
+                        "canvasId": "canvas:1",
+                        "kind": "image",
+                        "title": "参考图",
+                        "status": "idle",
+                        "originalName": "ref_2k.jpg",
+                        "assetPath": "sucanvas-input://sucanvas-imports/asset-1.jpg",
+                        "generationPlaceholder": False,
+                        "downloadUrl": "/v1/agent/nodes/node:img-ref/asset",
+                    },
+                    "node:placeholder-1": {
+                        "id": "node:placeholder-1",
+                        "canvasId": "canvas:1",
+                        "kind": "generated-video",
+                        "title": "生成中",
+                        "status": "running",
+                        "generationPlaceholder": True,
+                        "downloadUrl": None,
+                    },
+                    "node:text-only": {
+                        "id": "node:text-only",
+                        "canvasId": "canvas:1",
+                        "kind": "text",
+                        "title": "提示词",
+                        "status": "idle",
+                        "downloadUrl": None,
+                    },
+                }
+                node_obj = node_fixtures.get(
+                    node_id,
+                    {"id": node_id, "canvasId": "canvas:1", "kind": "image", "title": "Ref"},
+                )
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "canvasId": "canvas:1",
                         "canvas": {"id": "canvas:1", "name": "Demo"},
-                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "image", "title": "Ref"},
+                        "node": node_obj,
                         "incomingEdges": [],
                         "outgoingEdges": [],
                         "relatedNodes": [],
@@ -94,13 +165,28 @@ def make_handler(state: MockState):
                 state.requests.append(("GET", self.path, {}))
                 raw_id = self.path.rsplit("/nodes/", 1)[1].split("?", 1)[0]
                 node_id = raw_id.replace("%3A", ":")
+                node_obj = (
+                    {
+                        "id": "node:img-ref",
+                        "canvasId": "canvas:1",
+                        "kind": "image",
+                        "title": "参考图",
+                        "status": "idle",
+                        "originalName": "ref_2k.jpg",
+                        "assetPath": "sucanvas-input://sucanvas-imports/asset-1.jpg",
+                        "generationPlaceholder": False,
+                        "downloadUrl": "/v1/agent/nodes/node:img-ref/asset",
+                    }
+                    if node_id == "node:img-ref"
+                    else {"id": node_id, "canvasId": "canvas:1", "kind": "text", "title": "S01"}
+                )
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "canvasId": "canvas:1",
                         "canvas": {"id": "canvas:1", "name": "Demo"},
-                        "node": {"id": node_id, "canvasId": "canvas:1", "kind": "text", "title": "S01"},
+                        "node": node_obj,
                         "incomingEdges": [],
                         "outgoingEdges": [],
                         "relatedNodes": [],
@@ -1012,6 +1098,82 @@ class TestSucanvasCli(unittest.TestCase):
         )
         self.assertNotEqual(bad_sub.returncode, 0)
         self.assertIn("--source-node-id", bad_sub.stderr)
+
+    def test_download_and_cleanup_by_node_id(self) -> None:
+        cfg_res = run_cli(
+            [
+                "config",
+                "init",
+                "--base-url",
+                self.base_url,
+                "--token",
+                self.state.token,
+                "--download-dir",
+                str(self.dl_dir),
+            ],
+            self.env,
+        )
+        self.assertEqual(cfg_res.returncode, 0, cfg_res.stderr)
+
+        # 1) Direct download by node ID for a web upscale video without jobId.
+        dl_vid = run_cli(["download", "--node-id", "node:upscale-1"], self.env)
+        self.assertEqual(dl_vid.returncode, 0, dl_vid.stderr)
+        dl_vid_out = json.loads(dl_vid.stdout)
+        self.assertTrue(dl_vid_out["ok"])
+        self.assertEqual(dl_vid_out["nodeId"], "node:upscale-1")
+        self.assertEqual(dl_vid_out["canvasId"], "canvas:1")
+        rec = dl_vid_out["downloaded"][0]
+        self.assertEqual(rec["filename"], "Starlight_00025_.mp4")
+        self.assertEqual(rec["kind"], "generated-video")
+        self.assertEqual(rec["sourceGeneratorId"], "node:gen1")
+        vid_path = pathlib.Path(rec["filePath"])
+        self.assertEqual(vid_path.parent.name, "node_upscale-1")
+        self.assertEqual(vid_path.read_bytes(), self.state.video_bytes)
+
+        # 2) Canvas-verified download by node ID for an imported image node.
+        dl_img = run_cli(
+            ["download", "--node-id", "node:img-ref", "--canvas-id", "canvas:1"],
+            self.env,
+        )
+        self.assertEqual(dl_img.returncode, 0, dl_img.stderr)
+        dl_img_out = json.loads(dl_img.stdout)
+        img_path = pathlib.Path(dl_img_out["downloaded"][0]["filePath"])
+        self.assertEqual(img_path.name, "ref_2k.jpg")
+        self.assertEqual(img_path.read_bytes(), self.state.image_bytes)
+        self.assertIn(
+            ("GET", "/v1/agent/canvases/canvas%3A1/nodes/node%3Aimg-ref/asset", {}),
+            self.state.requests,
+        )
+
+        # 3) Placeholder / non-media / uncapable server fail clearly.
+        bad_ph = run_cli(["download", "--node-id", "node:placeholder-1"], self.env)
+        self.assertNotEqual(bad_ph.returncode, 0)
+        self.assertIn("placeholder", bad_ph.stderr.lower())
+
+        bad_txt = run_cli(["download", "--node-id", "node:text-only"], self.env)
+        self.assertNotEqual(bad_txt.returncode, 0)
+        self.assertIn("does not carry a downloadable media asset", bad_txt.stderr)
+
+        self.state.node_download_enabled = False
+        bad_cap = run_cli(["download", "--node-id", "node:upscale-1"], self.env)
+        self.assertNotEqual(bad_cap.returncode, 0)
+        self.assertIn("features.nodeDownload", bad_cap.stderr)
+        self.state.node_download_enabled = True
+
+        # 4) Cleanup filters strictly by --node-id without deleting other manifest files.
+        cl_dry = run_cli(["cleanup", "--dry-run", "--node-id", "node:upscale-1"], self.env)
+        self.assertEqual(cl_dry.returncode, 0, cl_dry.stderr)
+        cl_dry_out = json.loads(cl_dry.stdout)
+        self.assertEqual(cl_dry_out["deletedCount"], 1)
+        self.assertTrue(vid_path.is_file())
+
+        cl_real = run_cli(["cleanup", "--node-id", "node:upscale-1"], self.env)
+        self.assertEqual(cl_real.returncode, 0, cl_real.stderr)
+        cl_real_out = json.loads(cl_real.stdout)
+        self.assertEqual(cl_real_out["deletedCount"], 1)
+        self.assertEqual(cl_real_out["deletedFiles"][0]["nodeId"], "node:upscale-1")
+        self.assertFalse(vid_path.exists())
+        self.assertTrue(img_path.is_file())
 
 
 if __name__ == "__main__":

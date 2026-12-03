@@ -172,13 +172,15 @@ When updating a reference image/audio/video to a revised V2 asset across existin
    ```
    (or `nodes --canvas-id "<canvasId>" --kind video-generation`) and confirm every affected downstream `video-generation` node's `incomingNodeIds` order and the target node's updated `assetPath` are 100% accurate before submitting new renders.
 
-### 6. Download completed videos locally & verify effective preset (on-demand only)
+### 6. Download completed videos & node media assets locally (on-demand only)
 > **Default policy**: Never auto-download MP4s locally by default. For `local`/`colab` H3 jobs, stop immediately after `submit` + `incomingNodeIds` verification (no `wait`, no `download`); for external cloud platform CLI jobs (`jimeng-cn`, `dreamina-jp`, `libtv`, `lovart`), track to terminal state with `wait` first, then stop without downloading. Only run `download` when the user explicitly requests video evaluation, local download, post-processing/frame-export, or multi-round autonomous iteration.
 ```bash
 python3 scripts/sucanvas.py download --job-id "<jobId>"
+# Direct Node ID download (works without a jobId: web high-step reruns, Topaz Starlight upscales, manually imported media; requires features.nodeDownload=true):
+python3 scripts/sucanvas.py download --node-id "<nodeId>" [--canvas-id "<canvasId>"]
 ```
 
-For `local` MP4 outputs, `download` automatically runs `ffprobe` (when available) to verify rendered dimensions and embedded ComfyUI `ResolutionSelector.megapixels`, primary `BasicScheduler.steps`, and `UNETLoader` against `job.presetName` (`verification.presetMatched`).
+For `.mp4` / video outputs (`--job-id` or `--node-id`), `download` automatically runs `ffprobe` (when available) to verify rendered dimensions and embedded ComfyUI `ResolutionSelector.megapixels`, primary `BasicScheduler.steps`, and `UNETLoader` (and checks against `job.presetName` for `--job-id` local renders).
 
 Optionally pass `--auto-cleanup-mb 2048` or `--auto-cleanup-keep 20` (or configure defaults in `config init`) to automatically cap local disk usage after downloading.
 
@@ -191,6 +193,7 @@ python3 scripts/sucanvas.py cleanup --older-than-days 7
 python3 scripts/sucanvas.py cleanup --max-total-mb 2048
 python3 scripts/sucanvas.py cleanup --keep-latest 10
 python3 scripts/sucanvas.py cleanup --job-id "<jobId>"
+python3 scripts/sucanvas.py cleanup --node-id "<nodeId>"
 ```
 
 ## Safety Rules

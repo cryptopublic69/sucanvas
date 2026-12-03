@@ -13,7 +13,10 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
-pub(super) fn download_disposition(path: &std::path::Path) -> axum::http::HeaderValue {
+pub(super) fn content_disposition(
+    disposition: &str,
+    path: &std::path::Path,
+) -> axum::http::HeaderValue {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -39,9 +42,13 @@ pub(super) fn download_disposition(path: &std::path::Path) -> axum::http::Header
             }
         })
         .collect();
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    format!("{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
         .parse()
         .unwrap()
+}
+
+pub(super) fn download_disposition(path: &std::path::Path) -> axum::http::HeaderValue {
+    content_disposition("attachment", path)
 }
 
 pub async fn upload(State(state): State<WebState>, mut multipart: Multipart) -> Response {

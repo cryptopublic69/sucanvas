@@ -25,6 +25,14 @@ DEFAULT_CONFIG_PATH = pathlib.Path.home() / ".config" / "sucanvas" / "config.jso
 LEGACY_CONFIG_PATH = pathlib.Path.home() / ".config" / "sucanvas-h3" / "config.json"
 DEFAULT_DOWNLOAD_DIR = pathlib.Path.home() / ".cache" / "sucanvas" / "downloads"
 MANIFEST_FILENAME = "manifest.json"
+DOWNLOADABLE_MEDIA_KINDS = (
+    "generated-video",
+    "video",
+    "generated-image",
+    "image",
+    "audio",
+    "generated-audio",
+)
 
 
 class CliError(Exception):
@@ -384,6 +392,7 @@ def _run_cleanup(
     keep_latest: int | None = None,
     max_total_mb: float | None = None,
     job_id: str | None = None,
+    node_id: str | None = None,
     delete_all: bool = False,
     prune_missing: bool = False,
 ) -> dict[str, Any]:
@@ -423,6 +432,11 @@ def _run_cleanup(
         if job_id:
             for idx, entry in enumerate(ordered):
                 if entry.get("jobId") == job_id:
+                    to_delete_ids.add(idx)
+
+        if node_id:
+            for idx, entry in enumerate(ordered):
+                if entry.get("nodeId") == node_id:
                     to_delete_ids.add(idx)
 
         if older_than_days is not None:
@@ -479,6 +493,7 @@ def _run_cleanup(
         deleted_files.append(
             {
                 "jobId": entry.get("jobId"),
+                "nodeId": entry.get("nodeId"),
                 "filePath": raw_path,
                 "sizeBytes": size,
             }
@@ -1091,7 +1106,138 @@ def cmd_wait(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, An
         time.sleep(poll)
 
 
+def _node_download_filename(node: dict[str, Any]) -> str:
+    kind = str(node.get("kind") or "").strip()
+    asset_path = str(node.get("assetPath") or "").strip()
+    asset_base = asset_path.replace("\\", "/").rsplit("/", 1)[-1].strip() if asset_path else ""
+    fallback_ext = {
+        "image": ".png",
+        "generated-image": ".png",
+        "audio": ".mp3",
+        "generated-audio": ".mp3",
+    }.get(kind, ".mp4")
+    if "." in asset_base:
+        fallback_ext = f".{asset_base.rsplit('.', 1)[-1]}"
+    raw_name = str(node.get("originalName") or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not raw_name:
+        raw_name = asset_base
+    if not raw_name:
+        title = str(node.get("title") or "").strip() or "asset"
+        raw_name = title if "." in title else f"{title}{fallback_ext}"
+    return _sanitize_local_filename(raw_name, f"asset{fallback_ext}")
+
+
+def _auto_cleanup_if_configured(
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    download_dir: pathlib.Path,
+) -> dict[str, Any] | None:
+    max_mb = (
+        args.auto_cleanup_mb
+        if args.auto_cleanup_mb is not None
+        else settings.get("autoCleanupMaxMb")
+    )
+    keep_latest = (
+        args.auto_cleanup_keep
+        if args.auto_cleanup_keep is not None
+        else settings.get("autoCleanupKeepLatest")
+    )
+    if max_mb is None and keep_latest is None:
+        return None
+    return _run_cleanup(
+        download_dir,
+        dry_run=False,
+        keep_latest=keep_latest,
+        max_total_mb=max_mb,
+        prune_missing=True,
+    )
+
+
+def _download_by_node_id(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    node_id = _validate_node_id(args.node_id)
+    caps = _http_json(settings, "GET", "/v1/agent/capabilities")
+    features = caps.get("features")
+    if isinstance(features, dict) and not features.get("nodeDownload"):
+        raise CliError(
+            "Server does not advertise features.nodeDownload=true; "
+            "please upgrade SuCanvas Web before running `download --node-id`."
+        )
+
+    nid = urllib.parse.quote(node_id, safe="")
+    req_canvas_id = args.canvas_id.strip() if getattr(args, "canvas_id", None) else ""
+    if req_canvas_id:
+        cid = urllib.parse.quote(req_canvas_id, safe="")
+        lookup_path = f"/v1/agent/canvases/{cid}/nodes/{nid}"
+        asset_route = f"/v1/agent/canvases/{cid}/nodes/{nid}/asset"
+    else:
+        lookup_path = f"/v1/agent/nodes/{nid}"
+        asset_route = f"/v1/agent/nodes/{nid}/asset"
+
+    info = _http_json(settings, "GET", lookup_path)
+    node = info.get("node") if isinstance(info.get("node"), dict) else {}
+    canvas_id = info.get("canvasId") or node.get("canvasId") or (info.get("canvas") or {}).get("id")
+    kind = str(node.get("kind") or "").strip()
+    if kind not in DOWNLOADABLE_MEDIA_KINDS:
+        raise CliError(f"Node {node_id} (kind: {kind or 'unknown'}) does not carry a downloadable media asset.")
+    if node.get("generationPlaceholder"):
+        raise CliError(f"Node {node_id} is a generation placeholder and is not ready for download.")
+    node_status = str(node.get("status") or "").strip().lower()
+    if node_status in {"queued", "running", "pending", "failed", "cancelled"}:
+        raise CliError(f"Node {node_id} asset is not ready (status: {node.get('status')}).")
+
+    if not req_canvas_id:
+        advertised = node.get("downloadUrl")
+        if isinstance(advertised, str) and advertised.startswith("/v1/agent/"):
+            asset_route = advertised
+
+    download_dir = pathlib.Path(args.out_dir).expanduser() if args.out_dir else settings["downloadDir"]
+    download_dir.mkdir(parents=True, exist_ok=True)
+    manifest = _load_manifest(download_dir)
+    entries: list[dict[str, Any]] = [
+        e for e in manifest.get("entries", []) if isinstance(e, dict)
+    ]
+
+    safe_node_id = _sanitize_local_filename(node_id.replace(":", "_"), "node")
+    node_dir = safe_node_id if safe_node_id.startswith("node_") else f"node_{safe_node_id}"
+    safe_name = _node_download_filename(node)
+    dest_path = download_dir / node_dir / safe_name
+
+    size_bytes, _ = _stream_download(settings, asset_route, dest_path)
+    verification = _inspect_mp4_comfy_meta(dest_path)
+    record: dict[str, Any] = {
+        "nodeId": node_id,
+        "canvasId": canvas_id,
+        "sourceGeneratorId": node.get("sourceGeneratorId"),
+        "kind": kind,
+        "filePath": str(dest_path),
+        "filename": safe_name,
+        "sizeBytes": size_bytes,
+        "downloadedAt": _utc_now_iso(),
+    }
+    if verification is not None:
+        record["verification"] = verification
+
+    entries = [e for e in entries if str(e.get("filePath", "")) != str(dest_path)]
+    entries.append(record)
+    _save_json_atomic(_manifest_path(download_dir), {"version": 1, "entries": entries})
+
+    cleanup_result = _auto_cleanup_if_configured(args, settings, download_dir)
+    return {
+        "ok": True,
+        "nodeId": node_id,
+        "canvasId": canvas_id,
+        "downloadDir": str(download_dir),
+        "downloaded": [record],
+        "cleanup": cleanup_result,
+    }
+
+
 def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str, Any]:
+    if getattr(args, "node_id", None):
+        return _download_by_node_id(args, settings)
+    if not args.job_id:
+        raise CliError("Specify --job-id or --node-id.")
+
     jid = urllib.parse.quote(args.job_id, safe="")
     info = _http_json(settings, "GET", f"/v1/agent/jobs/{jid}")
     job = info.get("job", {}) if isinstance(info.get("job"), dict) else {}
@@ -1159,25 +1305,7 @@ def cmd_download(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str
 
     _save_json_atomic(_manifest_path(download_dir), {"version": 1, "entries": entries})
 
-    cleanup_result = None
-    max_mb = (
-        args.auto_cleanup_mb
-        if args.auto_cleanup_mb is not None
-        else settings.get("autoCleanupMaxMb")
-    )
-    keep_latest = (
-        args.auto_cleanup_keep
-        if args.auto_cleanup_keep is not None
-        else settings.get("autoCleanupKeepLatest")
-    )
-    if max_mb is not None or keep_latest is not None:
-        cleanup_result = _run_cleanup(
-            download_dir,
-            dry_run=False,
-            keep_latest=keep_latest,
-            max_total_mb=max_mb,
-            prune_missing=True,
-        )
+    cleanup_result = _auto_cleanup_if_configured(args, settings, download_dir)
 
     out_payload: dict[str, Any] = {
         "ok": True,
@@ -1201,6 +1329,7 @@ def cmd_cleanup(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str,
     if (
         not args.all
         and args.job_id is None
+        and args.node_id is None
         and args.older_than_days is None
         and args.keep_latest is None
         and args.max_total_mb is None
@@ -1208,7 +1337,7 @@ def cmd_cleanup(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str,
     ):
         raise CliError(
             "Specify at least one cleanup policy: --older-than-days, --keep-latest, "
-            "--max-total-mb, --job-id, --all, or --prune-missing."
+            "--max-total-mb, --job-id, --node-id, --all, or --prune-missing."
         )
     return _run_cleanup(
         download_dir,
@@ -1217,6 +1346,7 @@ def cmd_cleanup(args: argparse.Namespace, settings: dict[str, Any]) -> dict[str,
         keep_latest=args.keep_latest,
         max_total_mb=args.max_total_mb,
         job_id=args.job_id,
+        node_id=args.node_id,
         delete_all=bool(args.all),
         prune_missing=bool(args.prune_missing),
     )
@@ -1512,8 +1642,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--poll", type=float, default=5.0, help="Poll interval seconds")
     p_wait.set_defaults(func=cmd_wait)
 
-    p_download = sub.add_parser("download", help="Download generated output video(s) locally", parents=[common])
-    p_download.add_argument("--job-id", required=True, help="Succeeded job ID")
+    p_download = sub.add_parser("download", help="Download generated output video(s) or node media assets locally", parents=[common])
+    dl_target = p_download.add_mutually_exclusive_group(required=True)
+    dl_target.add_argument("--job-id", help="Succeeded job ID")
+    dl_target.add_argument("--node-id", help="Canvas media node ID to download directly (works without a jobId)")
+    p_download.add_argument("--canvas-id", help="Optional canvas ID to validate membership when using --node-id")
     p_download.add_argument("--index", default="0", help="Output index (0, 1, ...) or 'all'")
     p_download.add_argument("--out-dir", help="Local download cache directory override")
     p_download.add_argument("--auto-cleanup-mb", type=float, help="Enforce cache size limit after download")
@@ -1524,13 +1657,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("--job-id", required=True, help="Job ID")
     p_cancel.set_defaults(func=cmd_cancel)
 
-    p_cleanup = sub.add_parser("cleanup", help="Safely clean locally cached downloaded videos", parents=[common])
+    p_cleanup = sub.add_parser("cleanup", help="Safely clean locally cached downloaded videos/assets", parents=[common])
     p_cleanup.add_argument("--out-dir", help="Local download cache directory override")
     p_cleanup.add_argument("--dry-run", action="store_true", help="Preview deletions without removing files")
     p_cleanup.add_argument("--older-than-days", type=float, help="Delete videos older than N days")
     p_cleanup.add_argument("--keep-latest", type=int, help="Keep only the newest N videos")
     p_cleanup.add_argument("--max-total-mb", type=float, help="Delete oldest videos until total size <= MB")
-    p_cleanup.add_argument("--job-id", help="Delete cached videos for a specific jobId")
+    p_cleanup.add_argument("--job-id", help="Delete cached files for a specific jobId")
+    p_cleanup.add_argument("--node-id", help="Delete cached files for a specific nodeId")
     p_cleanup.add_argument("--all", action="store_true", help="Delete all manifest-tracked cached videos")
     p_cleanup.add_argument("--prune-missing", action="store_true", help="Remove stale manifest entries whose files are gone")
     p_cleanup.set_defaults(func=cmd_cleanup)

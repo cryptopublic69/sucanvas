@@ -8,7 +8,7 @@ All endpoints require `Authorization: Bearer <token>` (from SuCanvas Web `data/w
 `GET /v1/agent/capabilities`
 
 Returns:
-- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true, promptVersionControl: true }` (use for capability detection before invoking canvas mutation, node lookup, prompt version control, or live UI locate commands)
+- `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true, nodeDownload: true, promptVersionControl: true }` (use for capability detection before invoking canvas mutation, node lookup, node download, prompt version control, or live UI locate commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured, defaultSampler, defaultScheduler, samplerOptions, schedulerOptions }`
 - `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, defaultSampler, defaultScheduler, samplerOptions, schedulerOptions, error }`
@@ -39,7 +39,7 @@ Returns:
   - Every summarized node includes `id`, `canvasId`, `kind`, `title`, `x`, `y`, `width`, `height`, `status`, `incomingNodeIds` (ordered by `edges.created_at ASC`), and `outgoingNodeIds`.
   - `text` nodes also include `contentType`, active `text`, `information`, `activeVersionId`, `activeVersionLabel`, `bestVersionId`, `bestVersionLabel`, `versionCount`, `versionLabels`, `generationOptions`, `durationOverrideSeconds`, `durationSeconds`, `referenceSelection`, and (when `includeVersions=true`, `nodeId` filter is set, or via single-node `GET`) full `promptVersions[]` (`{ id, label, title, text, information, createdAt, source, generationOptions, durationOverrideSeconds, durationSeconds, referenceSelection, isActive, isBest }`).
   - `video-generation` nodes also include `workflowModuleId`, `generationMode`, `generationChannel`, `presetId`, `presetName`, `aspectRatio`, `durationSeconds`, `samplerName`, `scheduler`.
-  - Media, generated, and folder nodes (`image`, `audio`, `video`, `generated-image`, `generated-video`, `folder`, etc.) also include `originalName`, `assetPath`, `videoUrl`, `sourceGeneratorId`, `materialNote`, `childCanvasId`, `externalProvider`, `externalModelId`, `externalModelLabel`, `costCredits`, `generationPlaceholder`.
+  - Media, generated, and folder nodes (`image`, `audio`, `video`, `generated-image`, `generated-video`, `folder`, etc.) also include `originalName`, `assetPath`, `videoUrl`, `sourceGeneratorId`, `materialNote`, `childCanvasId`, `externalProvider`, `externalModelId`, `externalModelLabel`, `costCredits`, `generationPlaceholder`, plus **`downloadUrl`** (`"/v1/agent/nodes/<nodeId>/asset"` when the node is a ready downloadable media asset, otherwise `null` for non-media nodes, placeholders, queued/running/failed nodes, or missing sources).
 
 ### 4. Upload reference assets
 `POST /v1/agent/assets` (`multipart/form-data`)
@@ -70,12 +70,17 @@ Key fields:
 
 Returns `202 Accepted` immediately with `{ ok, canvasCreated, deduplicated, job }` (including `promptNodeId`, `promptVersionId`, `promptVersionLabel`, `generatorNodeId`, `placeholderNodeId`; plus `externalJobId`, `externalProvider`, `externalProviderLabel`, `externalModelId`, `externalModelLabel`, `stageMessage`, `costCredits`, `quoteSummary` for external channels). The server creates placeholder canvas nodes immediately, runs ComfyUI or the external provider CLI in the background, and automatically updates the canvas placeholder into playable `generated-video` nodes + SSE events even if the caller disconnects.
 
-### 6. Poll, cancel, and download outputs
+### 6. Poll, cancel, and download outputs or node media assets
 - `GET /v1/agent/jobs/{jobId}`: returns `{ ok, job }` (`status`: `queued` | `running` | `succeeded` | `failed` | `cancelled`; external jobs also report live `stageMessage` and `costCredits`; ComfyUI jobs also include `presetId`, `presetName`, `durationSeconds`, `aspectRatio`, `effectiveMegapixels`, `effectiveSteps`, `effectiveDiffusionModel`). Reconciles orphaned jobs automatically.
 - `POST /v1/agent/jobs/{jobId}/cancel`: cancels the ComfyUI prompt or external provider job and marks the canvas placeholder `cancelled`.
 - `GET /v1/agent/jobs/{jobId}/outputs/{index}`: streams the generated video file with `Content-Disposition`.
+- `GET / HEAD /v1/agent/nodes/{nodeId}/asset?disposition=attachment|inline` and `GET / HEAD /v1/agent/canvases/{canvasId}/nodes/{nodeId}/asset?disposition=attachment|inline`:
+  - Bearer-authenticated streaming download for any ready canvas media node (`generated-video`, `video`, `generated-image`, `image`, `audio`, `generated-audio`) even when created in the web UI without an Agent `jobId` (e.g., manual high-step reruns, Topaz Starlight upscales with Windows `\` or `/` subfolders, or uploaded reference media).
+  - Supports `?disposition=attachment|inline` (default `attachment`, preserving `originalName` with RFC 5987 UTF-8 filename), `HEAD` (`200 OK` + `Content-Length`), and `Range` requests (`206 Partial Content` + `Content-Range`, `Accept-Ranges: bytes`, `416` if unsatisfiable).
+  - Resolves `assetPath` (`sucanvas-output://`, `sucanvas-input://`, `sucanvas://colab-outputs/...`, `sucanvas://provider-outputs/...`, `/api/resource?resource=...`) or legacy `videoUrl`/`/api/comfy/view` query paths with strict canonical `realpath` containment against configured media roots; never opens `/api/comfy/view` to Bearer auth.
+  - Errors: `400` on invalid `nodeId` (`n/a`), non-media node `kind`, or invalid `disposition`; `401` on missing/invalid Bearer token; `403` on path traversal / symlink escape outside media roots; `404` on missing node, canvas mismatch, or missing file; `409` on `generationPlaceholder: true` or `queued`/`running`/`pending`/`failed`/`cancelled` states.
 
-### 7. Replace media asset in place
+### 7. Replace media asset in place (symmetrical `PUT` / `POST` on `/asset`)
 `PUT /v1/agent/canvases/{canvasId}/nodes/{nodeId}/asset` (also accepts `POST`) (`multipart/form-data`)
 - `file` (required): replacement media file matching the existing node's kind (`image`, `audio`, or `video`; mismatched kinds return `400`).
 - `title` (optional): updates node title when non-empty.

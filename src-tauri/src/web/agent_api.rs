@@ -6,8 +6,12 @@
 //! cancellation, and output video streaming.
 
 use super::{
-    files::{download_disposition, resolve as resolve_resource_file, serve as serve_resource_file},
+    files::{
+        content_disposition, download_disposition, resolve as resolve_resource_file,
+        serve as serve_resource_file,
+    },
     media::reference_outputs,
+    posters::migration_replacement,
     rpc::{self, ensure_contained},
     storage::{self, IMPORT_FOLDER},
     users::Role,
@@ -406,6 +410,7 @@ pub(crate) fn router(state: WebState) -> Router {
         .route("/v1/agent/canvases", get(list_canvases).post(create_canvas))
         .route("/v1/agent/nodes/{node_id}", get(get_node_by_id))
         .route("/v1/agent/nodes/{node_id}/locate", post(locate_node_by_id))
+        .route("/v1/agent/nodes/{node_id}/asset", get(download_node_asset_by_id))
         .route("/v1/agent/canvases/{canvas_id}/nodes", get(get_canvas_nodes))
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}",
@@ -419,7 +424,8 @@ pub(crate) fn router(state: WebState) -> Router {
         )
         .route(
             "/v1/agent/canvases/{canvas_id}/nodes/{node_id}/asset",
-            put(replace_node_asset)
+            get(download_canvas_node_asset)
+                .put(replace_node_asset)
                 .post(replace_node_asset)
                 .layer(DefaultBodyLimit::max(upload_limit)),
         )
@@ -1077,6 +1083,7 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
             "nodePatch": true,
             "nodeLookup": true,
             "nodeLocate": true,
+            "nodeDownload": true,
             "promptVersionControl": true,
         },
         "kinds": ["h3-video", "external-video"],
@@ -1754,7 +1761,69 @@ fn summarize_node_with_options(
             .cloned()
             .unwrap_or(Value::Bool(false));
     }
+    summary["downloadUrl"] = node_download_url(node)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
     summary
+}
+
+fn is_downloadable_media_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim(),
+        "generated-video" | "video" | "generated-image" | "image" | "audio" | "generated-audio"
+    )
+}
+
+fn media_family_for_kind(kind: &str) -> &'static str {
+    match kind.trim() {
+        "generated-video" | "video" => "video",
+        "generated-image" | "image" => "image",
+        "audio" | "generated-audio" => "audio",
+        _ => "",
+    }
+}
+
+fn node_unready_reason(node: &NodeRecord) -> Option<String> {
+    if node
+        .content
+        .get("generationPlaceholder")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("Node asset is not ready yet (placeholder or active generation)".into());
+    }
+    match node.status.trim().to_ascii_lowercase().as_str() {
+        "queued" | "running" | "pending" => {
+            Some("Node asset is not ready yet (placeholder or active generation)".into())
+        }
+        "failed" | "cancelled" => Some(format!(
+            "Node asset is unavailable (status: {})",
+            node.status.trim()
+        )),
+        _ => None,
+    }
+}
+
+fn node_has_media_source(content: &Value) -> bool {
+    ["assetPath", "videoUrl", "imageUrl", "audioUrl", "assetUrl", "filename"]
+        .into_iter()
+        .any(|key| {
+            content
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|val| !val.trim().is_empty())
+        })
+}
+
+fn node_download_url(node: &NodeRecord) -> Option<String> {
+    if is_downloadable_media_kind(&node.kind)
+        && node_unready_reason(node).is_none()
+        && node_has_media_source(&node.content)
+    {
+        Some(format!("/v1/agent/nodes/{}/asset", node.id))
+    } else {
+        None
+    }
 }
 
 fn validate_lookup_node_id(raw_node_id: &str) -> Result<&str, Response> {
@@ -7463,6 +7532,475 @@ async fn download_job_output(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct NodeAssetQuery {
+    disposition: Option<String>,
+}
+
+fn media_data_subdirs(state: &WebState) -> Vec<PathBuf> {
+    vec![
+        state.core.assets_dir.clone(),
+        state.core.data_dir.join("assets"),
+        state.core.data_dir.join("uploads"),
+        state.core.data_dir.join("temp").join("image-resize"),
+        state.core.data_dir.join("temp"),
+        state
+            .core
+            .data_dir
+            .join(crate::colab_channel::COLAB_OUTPUTS_DIR),
+        state.core.data_dir.join(PROVIDER_OUTPUTS_DIR),
+        state.downloads.clone(),
+    ]
+}
+
+fn allowed_media_roots(state: &WebState) -> Vec<PathBuf> {
+    let mut roots = media_data_subdirs(state);
+    if !state.config.comfy_input_directory.trim().is_empty() {
+        roots.push(PathBuf::from(state.config.comfy_input_directory.trim()));
+    }
+    if !state.config.comfy_output_directory.trim().is_empty() {
+        roots.push(PathBuf::from(state.config.comfy_output_directory.trim()));
+    }
+    roots
+}
+
+fn join_normalized_relative(root: &Path, raw_relative: &str) -> Result<PathBuf, StatusCode> {
+    let trimmed = raw_relative.trim().trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if trimmed.contains(['\0', ':']) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut joined = root.to_path_buf();
+    let mut pushed = 0usize;
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == ".." {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if part == "." {
+            continue;
+        }
+        joined.push(part);
+        pushed += 1;
+    }
+    if pushed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(joined)
+}
+
+fn canonicalize_and_contain(candidate: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, StatusCode> {
+    if candidate.to_string_lossy().chars().any(|c| c == '\0') {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if candidate.components().any(|part| match part {
+        std::path::Component::ParentDir => true,
+        std::path::Component::Normal(value) => value.to_string_lossy().contains(':'),
+        _ => false,
+    }) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+
+    if candidate.exists() || std::fs::symlink_metadata(candidate).is_ok() {
+        let Ok(canonical) = std::fs::canonicalize(candidate) else {
+            // Broken symlink or unreadable leaf: still enforce ancestor containment.
+            let mut ancestor = candidate.parent();
+            while let Some(dir) = ancestor {
+                if let Ok(resolved_dir) = std::fs::canonicalize(dir) {
+                    if !canonical_roots.iter().any(|root| resolved_dir.starts_with(root)) {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                ancestor = dir.parent();
+            }
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if !canonical_roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !canonical.is_file() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return Ok(canonical);
+    }
+
+    if !canonical_roots.is_empty() {
+        let mut ancestor = candidate.parent();
+        while let Some(dir) = ancestor {
+            if let Ok(resolved_dir) = std::fs::canonicalize(dir) {
+                if !canonical_roots.iter().any(|root| resolved_dir.starts_with(root)) {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                return Err(StatusCode::NOT_FOUND);
+            }
+            ancestor = dir.parent();
+        }
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Err(StatusCode::NOT_FOUND)
+}
+
+fn resolve_view_url_for_download(state: &WebState, url: &reqwest::Url) -> Result<PathBuf, StatusCode> {
+    let pairs: BTreeMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let root_str = match pairs.get("type").map(String::as_str).unwrap_or("output") {
+        "output" => state.config.comfy_output_directory.trim(),
+        "input" => state.config.comfy_input_directory.trim(),
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    if root_str.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let filename = pairs
+        .get("filename")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if filename == "." || filename == ".." || filename.contains(['/', '\\', ':', '\0']) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let subfolder = pairs.get("subfolder").map(String::as_str).unwrap_or("");
+    let root_path = Path::new(root_str);
+    let target = if subfolder.trim().is_empty() {
+        root_path.join(filename)
+    } else {
+        join_normalized_relative(root_path, subfolder)?.join(filename)
+    };
+    canonicalize_and_contain(&target, &[root_path.to_path_buf()])
+}
+
+fn resolve_asset_ref_for_download(
+    state: &WebState,
+    raw_ref: &str,
+    depth: u8,
+) -> Result<PathBuf, StatusCode> {
+    if depth > 2 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let migrated = migration_replacement(&state.core.data_dir, trimmed)
+        .ok()
+        .flatten();
+    let effective = migrated.as_deref().unwrap_or(trimmed).trim();
+
+    if let Some(rest) = effective.strip_prefix("sucanvas-output://") {
+        let root_str = state.config.comfy_output_directory.trim();
+        if root_str.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let root = PathBuf::from(root_str);
+        let joined = join_normalized_relative(&root, rest)?;
+        return canonicalize_and_contain(&joined, &[root]);
+    }
+    if let Some(rest) = effective.strip_prefix("sucanvas-input://") {
+        let root_str = state.config.comfy_input_directory.trim();
+        if root_str.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let root = PathBuf::from(root_str);
+        let joined = join_normalized_relative(&root, rest)?;
+        return canonicalize_and_contain(&joined, &[root]);
+    }
+    if let Some(rest) = effective.strip_prefix("sucanvas://") {
+        let joined = join_normalized_relative(&state.core.data_dir, rest)?;
+        return canonicalize_and_contain(&joined, &media_data_subdirs(state));
+    }
+    if effective.starts_with("/api/resource?") {
+        let Ok(parsed) = reqwest::Url::parse(&format!("http://localhost{effective}")) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let resource = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "resource")
+            .map(|(_, v)| v.into_owned())
+            .ok_or(StatusCode::NOT_FOUND)?;
+        return resolve_asset_ref_for_download(state, &resource, depth + 1);
+    }
+    if effective.starts_with("/api/comfy/view?") {
+        let Ok(parsed) = reqwest::Url::parse(&format!("http://localhost{effective}")) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        return resolve_view_url_for_download(state, &parsed);
+    }
+    if effective.starts_with("http://") || effective.starts_with("https://") {
+        let Ok(parsed) = reqwest::Url::parse(effective) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let comfy_base = state.config.comfy_url.trim().trim_end_matches('/');
+        if !comfy_base.is_empty() {
+            if let Ok(expected) = reqwest::Url::parse(&format!("{comfy_base}/view")) {
+                if parsed.origin() == expected.origin() && parsed.path() == expected.path() {
+                    return resolve_view_url_for_download(state, &parsed);
+                }
+            }
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    // Legacy raw path (only accepted when strictly contained in an allowed media directory).
+    let candidate = Path::new(effective);
+    canonicalize_and_contain(candidate, &allowed_media_roots(state))
+}
+
+fn resolve_node_media_file(state: &WebState, node: &NodeRecord) -> Result<PathBuf, StatusCode> {
+    if let Some(asset_path) = node
+        .content
+        .get("assetPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return resolve_asset_ref_for_download(state, asset_path, 0);
+    }
+
+    for key in ["videoUrl", "imageUrl", "audioUrl", "assetUrl"] {
+        if let Some(raw_url) = node
+            .content
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            match resolve_asset_ref_for_download(state, raw_url, 0) {
+                Ok(path) => return Ok(path),
+                Err(StatusCode::FORBIDDEN) => return Err(StatusCode::FORBIDDEN),
+                Err(_) => {}
+            }
+        }
+    }
+
+    if let Some(filename) = node
+        .content
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if filename == "." || filename == ".." || filename.contains(['/', '\\', ':', '\0']) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let file_type = node
+            .content
+            .get("fileType")
+            .or_else(|| node.content.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("output");
+        let root_str = match file_type {
+            "input" => state.config.comfy_input_directory.trim(),
+            _ => state.config.comfy_output_directory.trim(),
+        };
+        if !root_str.is_empty() {
+            let root_path = Path::new(root_str);
+            let subfolder = node
+                .content
+                .get("subfolder")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let target = if subfolder.trim().is_empty() {
+                root_path.join(filename)
+            } else {
+                join_normalized_relative(root_path, subfolder)?.join(filename)
+            };
+            return canonicalize_and_contain(&target, &[root_path.to_path_buf()]);
+        }
+    }
+
+    Err(StatusCode::NOT_FOUND)
+}
+
+fn node_asset_display_name(node: &NodeRecord, resolved_path: &Path) -> String {
+    node.content
+        .get("originalName")
+        .and_then(Value::as_str)
+        .or_else(|| node.content.get("filename").and_then(Value::as_str))
+        .and_then(|raw| raw.trim().rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .map(str::to_owned)
+        .or_else(|| {
+            resolved_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "download".to_owned())
+}
+
+async fn serve_node_asset(
+    state: WebState,
+    node: NodeRecord,
+    query: NodeAssetQuery,
+    request: axum::http::Request<Body>,
+) -> Response {
+    let disposition = match query.disposition.as_deref() {
+        None => "attachment",
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "attachment" => "attachment",
+            "inline" => "inline",
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid disposition: expected 'attachment' or 'inline'",
+                )
+            }
+        },
+    };
+
+    if !is_downloadable_media_kind(&node.kind) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Node kind '{}' does not carry a downloadable media asset",
+                node.kind
+            ),
+        );
+    }
+
+    if let Some(reason) = node_unready_reason(&node) {
+        return api_error(StatusCode::CONFLICT, reason);
+    }
+
+    let path = match resolve_node_media_file(&state, &node) {
+        Ok(path) => path,
+        Err(StatusCode::FORBIDDEN) => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "Node media path is outside allowed server storage directories",
+            )
+        }
+        Err(_) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                format!("Media asset file not found for node {}", node.id),
+            )
+        }
+    };
+
+    let mut response = serve_resource_file(&path, request).await;
+    if response.status().is_success() {
+        let display_name = node_asset_display_name(&node, &path);
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            content_disposition(disposition, Path::new(&display_name)),
+        );
+        let needs_mime_refinement = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|ct| ct.eq_ignore_ascii_case("application/octet-stream"));
+        if needs_mime_refinement {
+            let candidate_mime = node
+                .content
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| {
+                    !m.is_empty()
+                        && m.is_ascii()
+                        && !m.chars().any(|c| c.is_control())
+                        && (m.starts_with("video/")
+                            || m.starts_with("image/")
+                            || m.starts_with("audio/"))
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    mime_type_for_media(media_family_for_kind(&node.kind), &display_name)
+                        .to_owned()
+                });
+            if let Ok(header_val) = candidate_mime.parse() {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, header_val);
+            }
+        }
+    }
+    response
+}
+
+async fn download_node_asset_by_id(
+    State(state): State<WebState>,
+    AxumPath(node_id): AxumPath<String>,
+    Query(query): Query<NodeAssetQuery>,
+    request: axum::http::Request<Body>,
+) -> Response {
+    let node_id = match validate_lookup_node_id(&node_id) {
+        Ok(id) => id.to_owned(),
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    let canvas_id = match state.core.database.node_canvas_id(&node_id) {
+        Ok(Some(canvas_id)) => canvas_id,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, format!("node not found: {node_id}")),
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, error.to_string()),
+    };
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let msg = error.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, msg);
+        }
+    };
+    let Some(node) = snapshot.nodes.into_iter().find(|candidate| candidate.id == node_id) else {
+        return api_error(StatusCode::NOT_FOUND, format!("node not found: {node_id}"));
+    };
+    serve_node_asset(state, node, query, request).await
+}
+
+async fn download_canvas_node_asset(
+    State(state): State<WebState>,
+    AxumPath((canvas_id, node_id)): AxumPath<(String, String)>,
+    Query(query): Query<NodeAssetQuery>,
+    request: axum::http::Request<Body>,
+) -> Response {
+    let node_id = match validate_lookup_node_id(&node_id) {
+        Ok(id) => id.to_owned(),
+        Err(resp) => return resp,
+    };
+    let state = state.connection_snapshot();
+    let snapshot = match state.core.database.load_project(&canvas_id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let msg = error.to_string();
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, msg);
+        }
+    };
+    let Some(node) = snapshot.nodes.into_iter().find(|candidate| candidate.id == node_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("node {node_id} not found in canvas {canvas_id}"),
+        );
+    };
+    serve_node_asset(state, node, query, request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10995,6 +11533,470 @@ mod tests {
             posted["prompt"]["124"]["inputs"]["scheduler"],
             "FlowMatchEulerDiscreteScheduler"
         );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn node_asset_download_supports_media_nodes_range_head_disposition_and_security_guards() {
+        let (root, state, app) = setup_test_env("");
+        let output_dir = PathBuf::from(&state.config.comfy_output_directory);
+        let input_dir = PathBuf::from(&state.config.comfy_input_directory);
+        let outside_dir = root.join("outside-secret");
+        std::fs::create_dir_all(output_dir.join("2026-12-03")).unwrap();
+        std::fs::create_dir_all(output_dir.join("video").join("Starlight")).unwrap();
+        std::fs::create_dir_all(input_dir.join(IMPORT_FOLDER)).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(state.core.data_dir.join(crate::colab_channel::COLAB_OUTPUTS_DIR)).unwrap();
+        std::fs::create_dir_all(state.core.data_dir.join(PROVIDER_OUTPUTS_DIR)).unwrap();
+
+        let preview_bytes = vec![0x41u8; 4096];
+        let upscale_bytes: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+        let image_bytes = b"\xff\xd8\xff\xe0JPEGDATA".to_vec();
+        let colab_bytes = b"COLAB-MP4-BYTES".to_vec();
+        let ext_bytes = b"EXT-MP4-BYTES".to_vec();
+        std::fs::write(output_dir.join("2026-12-03").join("Minimax_H3_00064_.mp4"), &preview_bytes).unwrap();
+        std::fs::write(output_dir.join("video").join("Starlight").join("Starlight_00025_.mp4"), &upscale_bytes).unwrap();
+        std::fs::write(input_dir.join(IMPORT_FOLDER).join("asset-eb478fca.jpg"), &image_bytes).unwrap();
+        std::fs::write(
+            state.core.data_dir.join(crate::colab_channel::COLAB_OUTPUTS_DIR).join("colab.mp4"),
+            &colab_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            state.core.data_dir.join(PROVIDER_OUTPUTS_DIR).join("ext.mp4"),
+            &ext_bytes,
+        )
+        .unwrap();
+        std::fs::write(outside_dir.join("secret.mp4"), b"SECRET").unwrap();
+        std::fs::write(state.core.data_dir.join("web-integration-token"), b"top-secret-token").unwrap();
+
+        let canvas = state.core.database.create_project("node-download-canvas").unwrap().canvas;
+        let other_canvas = state.core.database.create_project("other-canvas").unwrap().canvas;
+        let seed_node = |kind: &str, title: &str, status: &str, content: Value| -> String {
+            let created = state
+                .core
+                .database
+                .create_node(CreateNodeInput {
+                    canvas_id: Some(canvas.id.clone()),
+                    kind: Some(kind.to_owned()),
+                    title: title.to_owned(),
+                    content,
+                    source: Some("user".to_owned()),
+                    request_id: None,
+                    x: Some(100.0),
+                    y: Some(100.0),
+                    width: Some(360.0),
+                    height: Some(300.0),
+                })
+                .unwrap();
+            if status != "idle" {
+                state
+                    .core
+                    .database
+                    .update_node(UpdateNodeInput {
+                        id: created.node.id.clone(),
+                        title: None,
+                        content: None,
+                        x: None,
+                        y: None,
+                        width: None,
+                        height: None,
+                        status: Some(status.to_owned()),
+                    })
+                    .unwrap();
+            }
+            created.node.id
+        };
+
+        let preview_id = seed_node(
+            "generated-video",
+            "高精重跑",
+            "idle",
+            json!({
+                "originalName": "Minimax_H3_00064_.mp4",
+                "assetPath": "sucanvas-output://2026-12-03/Minimax_H3_00064_.mp4",
+                "videoUrl": "/api/comfy/view?filename=Minimax_H3_00064_.mp4&subfolder=2026-12-03&type=output",
+                "generationPlaceholder": false
+            }),
+        );
+        let upscale_id = seed_node(
+            "generated-video",
+            "超分预览",
+            "idle",
+            json!({
+                "originalName": "Starlight_00025_.mp4",
+                "assetPath": "sucanvas-output://video\\Starlight\\Starlight_00025_.mp4",
+                "videoUrl": "/api/comfy/view?filename=Starlight_00025_.mp4&subfolder=video%5CStarlight&type=output",
+                "generationPlaceholder": false
+            }),
+        );
+        let legacy_view_id = seed_node(
+            "generated-video",
+            "旧版仅viewUrl",
+            "idle",
+            json!({
+                "originalName": "Starlight_00025_.mp4",
+                "videoUrl": "/api/comfy/view?filename=Starlight_00025_.mp4&subfolder=video%5CStarlight&type=output"
+            }),
+        );
+        let img_id = seed_node(
+            "image",
+            "引擎参考图",
+            "idle",
+            json!({
+                "originalName": "S05_engine_pistons_combustion_2k_q95.jpg",
+                "assetPath": "sucanvas-input://sucanvas-imports/asset-eb478fca.jpg"
+            }),
+        );
+        let colab_id = seed_node(
+            "generated-video",
+            "Colab成品",
+            "idle",
+            json!({
+                "originalName": "colab.mp4",
+                "assetPath": "sucanvas://colab-outputs/colab.mp4"
+            }),
+        );
+        let ext_id = seed_node(
+            "generated-video",
+            "即梦成品",
+            "idle",
+            json!({
+                "originalName": "ext.mp4",
+                "assetPath": "sucanvas://provider-outputs/ext.mp4"
+            }),
+        );
+        let text_id = seed_node("text", "提示词", "idle", json!({ "text": "hello" }));
+        let gen_id = seed_node("video-generation", "生成器", "idle", json!({}));
+        let placeholder_id = seed_node(
+            "generated-video",
+            "占位",
+            "running",
+            json!({ "generationPlaceholder": true }),
+        );
+        let running_id = seed_node(
+            "generated-video",
+            "运行中",
+            "running",
+            json!({ "assetPath": "sucanvas-output://2026-12-03/Minimax_H3_00064_.mp4" }),
+        );
+        let traversal_id = seed_node(
+            "generated-video",
+            "越界",
+            "idle",
+            json!({ "assetPath": "sucanvas-output://../outside-secret/secret.mp4" }),
+        );
+        let token_id = seed_node(
+            "image",
+            "令牌",
+            "idle",
+            json!({ "assetPath": "sucanvas://web-integration-token" }),
+        );
+        let outside_raw_id = seed_node(
+            "video",
+            "绝对越界",
+            "idle",
+            json!({ "assetPath": outside_dir.join("secret.mp4").to_string_lossy() }),
+        );
+
+        // T1: Capabilities advertises nodeDownload = true.
+        let (cap_status, cap) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/agent/capabilities")
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cap_status, StatusCode::OK);
+        assert_eq!(cap["features"]["nodeDownload"], true);
+
+        // Node summary downloadUrl checks (Section 3.3).
+        let (lookup_status, lookup_vid) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{preview_id}"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(lookup_status, StatusCode::OK);
+        assert_eq!(lookup_vid["node"]["downloadUrl"], format!("/v1/agent/nodes/{preview_id}/asset"));
+
+        let (_, lookup_text) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{text_id}"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(lookup_text["node"]["downloadUrl"].is_null());
+
+        let (_, lookup_ph) = read_json(
+            app.clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{placeholder_id}"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(lookup_ph["node"]["downloadUrl"].is_null());
+
+        // T2: Unauthenticated request rejected with 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{preview_id}/asset"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // T3: Preview video without jobId streams with video/mp4 & attachment disposition.
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{preview_id}/asset"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        assert_eq!(preview_resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
+        assert_eq!(preview_resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert!(preview_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"Minimax_H3_00064_.mp4\""));
+        let preview_body = to_bytes(preview_resp.into_body(), 1024 * 64).await.unwrap();
+        assert_eq!(&preview_body[..], &preview_bytes[..]);
+
+        // T4: Backslash subfolder & legacy viewUrl-only node both stream exact bytes.
+        for target_id in [&upscale_id, &legacy_view_id] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{target_id}/asset"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "target={target_id}");
+            let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            assert_eq!(&body[..], &upscale_bytes[..], "target={target_id}");
+        }
+
+        // T5: Imported image + inline disposition + invalid disposition 400.
+        let img_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{img_id}/asset?disposition=inline"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), StatusCode::OK);
+        assert_eq!(img_resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert!(img_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline; filename=\"S05_engine_pistons_combustion_2k_q95.jpg\""));
+        let img_body = to_bytes(img_resp.into_body(), 1024 * 64).await.unwrap();
+        assert_eq!(&img_body[..], &image_bytes[..]);
+
+        let bad_disp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{img_id}/asset?disposition=bogus"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_disp.status(), StatusCode::BAD_REQUEST);
+
+        // T6: HEAD & Range (206 + 416).
+        let head_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/v1/agent/nodes/{upscale_id}/asset"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(head_resp.headers().get(header::CONTENT_LENGTH).unwrap(), "2048");
+        let head_body = to_bytes(head_resp.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty());
+
+        let range_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{upscale_id}/asset"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .header(header::RANGE, "bytes=0-1023")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_resp.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 0-1023/2048");
+        let range_body = to_bytes(range_resp.into_body(), 4096).await.unwrap();
+        assert_eq!(range_body.len(), 1024);
+        assert_eq!(&range_body[..], &upscale_bytes[0..1024]);
+
+        let oob_range = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/nodes/{upscale_id}/asset"))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .header(header::RANGE, "bytes=99999-100000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oob_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // T7: Non-media (400), placeholder/running (409), n/a / blank (400).
+        for bad_media in [text_id.as_str(), gen_id.as_str(), "n%2Fa", "%20"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{bad_media}/asset"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "id={bad_media}");
+        }
+        for unready in [placeholder_id, running_id] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{unready}/asset"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "id={unready}");
+        }
+
+        // T8: Canvas-scoped route enforces canvas membership.
+        let wrong_canvas = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/canvases/{}/nodes/{preview_id}/asset", other_canvas.id))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_canvas.status(), StatusCode::NOT_FOUND);
+
+        let right_canvas = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/v1/agent/canvases/{}/nodes/{preview_id}/asset", canvas.id))
+                    .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(right_canvas.status(), StatusCode::OK);
+
+        // T9: Path traversal / non-media data_dir / raw outside path -> 403 Forbidden.
+        for evil in [traversal_id, token_id, outside_raw_id] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{evil}/asset"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "evil={evil}");
+        }
+
+        // Colab & external provider outputs also stream cleanly.
+        for (nid, expected) in [(colab_id, &colab_bytes), (ext_id, &ext_bytes)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/agent/nodes/{nid}/asset"))
+                        .header(header::AUTHORIZATION, "Bearer secret-agent-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], &expected[..]);
+        }
 
         let _ = std::fs::remove_dir_all(root);
     }
