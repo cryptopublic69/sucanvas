@@ -108,6 +108,7 @@ export type ColabVideoPresetSettings = VideoRegenerationSettings & {
 export const COLAB_ALLOWED_LORAS: readonly string[] = [
   "MinimaxH3/pika_h3_flex_fl2va_comfy_bf16.safetensors",
   "MinimaxH3/MysticXXX_MMH3-V1.safetensors",
+  "MinimaxH3/H3_VBVR_Pro-V2.safetensors",
 ];
 
 export const COLAB_PROFILE_MODELS: Record<ColabProfileId, string> = {
@@ -115,11 +116,14 @@ export const COLAB_PROFILE_MODELS: Record<ColabProfileId, string> = {
     "MinimaxH3/dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_int8_row-wise_convrot_runtime_mixed.safetensors",
   cobijada:
     "MinimaxH3/Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors",
+  triprism_turbofusion:
+    "MinimaxH3/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors",
 };
 
 export const COLAB_PROFILE_LABELS: Record<ColabProfileId, string> = {
   dasiwa: "DaSiWa V5xs",
   cobijada: "Cobijada",
+  triprism_turbofusion: "TriPRISM-TurboFusion",
 };
 
 export function normalizeVideoChannel(
@@ -130,14 +134,40 @@ export function normalizeVideoChannel(
   return enabled && isWebMode && generationChannel === "colab" ? "colab" : "local";
 }
 
-export function canonicalColabLoraName(name: string | undefined): string | null {
+export function canonicalColabLoraName(
+  name: string | undefined,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
+): string | null {
   const normalized = (name ?? "").trim().replace(/\\/g, "/").toLowerCase();
   if (!normalized) return null;
-  return COLAB_ALLOWED_LORAS.find((candidate) => candidate.toLowerCase() === normalized) ?? null;
+  return (
+    allowedLoras.find(
+      (candidate) => candidate.trim().replace(/\\/g, "/").toLowerCase() === normalized,
+    ) ?? null
+  );
 }
 
-export function isAllowedColabLoraName(name: string): boolean {
-  return canonicalColabLoraName(name) !== null;
+export function isAllowedColabLoraName(
+  name: string,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
+): boolean {
+  return canonicalColabLoraName(name, allowedLoras) !== null;
+}
+
+export function resolveColabAllowedLoras(
+  profileStatus: { available?: boolean; allowedLoras?: readonly string[] } | null | undefined,
+  fallbackLoraOptions?: readonly string[],
+): string[] {
+  if (profileStatus?.available && Array.isArray(profileStatus.allowedLoras)) {
+    return [...profileStatus.allowedLoras];
+  }
+  if (profileStatus?.allowedLoras?.length) {
+    return [...profileStatus.allowedLoras];
+  }
+  if (fallbackLoraOptions?.length) {
+    return [...fallbackLoraOptions];
+  }
+  return [...COLAB_ALLOWED_LORAS];
 }
 
 export function h3SamplerFromValue(value: unknown, fallback = H3_DEFAULT_SAMPLER): string {
@@ -277,28 +307,31 @@ export function colabPresetStorageKey(profile: ColabProfileId): string {
 }
 
 export function colabWorkflowDefaultSettings(profile: ColabProfileId): ColabVideoPresetSettings {
+  const isTriprism = profile === "triprism_turbofusion";
   return {
     primaryResolutionMegapixels: 0.8,
     primaryUpscaleFactor: 1.0,
-    primaryVideoSteps: 5,
-    primaryAudioSteps: 5,
+    primaryVideoSteps: isTriprism ? 8 : 5,
+    primaryAudioSteps: isTriprism ? 8 : 5,
     colabSampler: COLAB_DEFAULT_SAMPLER,
-    colabScheduler: COLAB_DEFAULT_SCHEDULER,
+    colabScheduler: isTriprism ? "beta57" : COLAB_DEFAULT_SCHEDULER,
     loraName: COLAB_ALLOWED_LORAS[0],
     loraStrength: 0.6,
-    loraBypassed: false,
+    loraBypassed: isTriprism,
     primaryBrightness: 1.0,
     primaryContrast: 0.8,
     primarySaturation: 1.0,
-    styleLoras: [
-      {
-        name: COLAB_ALLOWED_LORAS[1],
-        strength: 0.35,
-        bypassed: false,
-        applyToSecondary: false,
-        applyToSecondPass: false,
-      },
-    ],
+    styleLoras: isTriprism
+      ? []
+      : [
+        {
+          name: COLAB_ALLOWED_LORAS[1],
+          strength: 0.35,
+          bypassed: false,
+          applyToSecondary: false,
+          applyToSecondPass: false,
+        },
+      ],
     diffusionModelName: COLAB_PROFILE_MODELS[profile],
   };
 }
@@ -306,10 +339,17 @@ export function colabWorkflowDefaultSettings(profile: ColabProfileId): ColabVide
 export function emptyColabVideoPresetsByProfile(
   storage: PresetStorage,
   parseSettings: (value: unknown) => VideoRegenerationSettings | null,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
 ): Record<ColabProfileId, VideoRegenerationPresetCollection> {
   return {
-    dasiwa: loadColabVideoPresets(storage, "dasiwa", parseSettings),
-    cobijada: loadColabVideoPresets(storage, "cobijada", parseSettings),
+    dasiwa: loadColabVideoPresets(storage, "dasiwa", parseSettings, allowedLoras),
+    cobijada: loadColabVideoPresets(storage, "cobijada", parseSettings, allowedLoras),
+    triprism_turbofusion: loadColabVideoPresets(
+      storage,
+      "triprism_turbofusion",
+      parseSettings,
+      allowedLoras,
+    ),
   };
 }
 
@@ -340,9 +380,12 @@ function stripColabPresetUnusedFields(settings: ColabVideoPresetSettings): Colab
 function sanitizeColabPresetSettings(
   profile: ColabProfileId,
   settings: ColabVideoPresetSettings,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
 ): ColabVideoPresetSettings {
   const lockedModel = COLAB_PROFILE_MODELS[profile];
-  const canonicalPrimaryLora = canonicalColabLoraName(settings.loraName);
+  const canonicalPrimaryLora = canonicalColabLoraName(settings.loraName, allowedLoras);
+  const fallbackPrimaryLora = allowedLoras[0] ?? "";
+  const fallbackStyleLora = allowedLoras[1] ?? allowedLoras[0] ?? "";
   return {
     ...stripColabPresetUnusedFields(settings),
     diffusionModelName: lockedModel,
@@ -350,15 +393,15 @@ function sanitizeColabPresetSettings(
     primaryAudioSteps: settings.primaryVideoSteps,
     colabSampler: colabSamplerFromValue(settings.colabSampler),
     colabScheduler: colabSchedulerFromValue(settings.colabScheduler),
-    loraName: canonicalPrimaryLora ?? COLAB_ALLOWED_LORAS[0],
+    loraName: canonicalPrimaryLora ?? fallbackPrimaryLora,
     loraBypassed: canonicalPrimaryLora ? (settings.loraBypassed ?? false) : true,
     styleLoras: settings.styleLoras.map((slot) => {
-      const canonicalStyleLora = canonicalColabLoraName(slot.name);
+      const canonicalStyleLora = canonicalColabLoraName(slot.name, allowedLoras);
       return canonicalStyleLora
         ? { ...slot, name: canonicalStyleLora, applyToSecondary: false, applyToSecondPass: false }
         : {
           ...slot,
-          name: COLAB_ALLOWED_LORAS[1],
+          name: fallbackStyleLora,
           bypassed: true,
           applyToSecondary: false,
           applyToSecondPass: false,
@@ -371,6 +414,7 @@ export function loadColabVideoPresets(
   storage: PresetStorage,
   profile: ColabProfileId,
   parseSettings: (value: unknown) => VideoRegenerationSettings | null,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
 ): VideoRegenerationPresetCollection {
   const key = colabPresetStorageKey(profile);
   const seededDefaultId = `colab-default-${profile}`;
@@ -379,7 +423,11 @@ export function loadColabVideoPresets(
       {
         id: seededDefaultId,
         name: `${COLAB_PROFILE_LABELS[profile]} 默认方案`,
-        settings: colabWorkflowDefaultSettings(profile),
+        settings: sanitizeColabPresetSettings(
+          profile,
+          colabWorkflowDefaultSettings(profile),
+          allowedLoras,
+        ),
       },
     ],
     defaultPresetId: seededDefaultId,
@@ -406,7 +454,7 @@ export function loadColabVideoPresets(
             ...settings,
             colabSampler: colabSamplerFromValue(rawEntry?.colabSampler),
             colabScheduler: colabSchedulerFromValue(rawEntry?.colabScheduler),
-          }),
+          }, allowedLoras),
         });
       }
     }
@@ -424,12 +472,17 @@ export function saveColabVideoPresets(
   storage: PresetStorage,
   profile: ColabProfileId,
   collection: VideoRegenerationPresetCollection,
+  allowedLoras: readonly string[] = COLAB_ALLOWED_LORAS,
 ): void {
   storage.setItem(keyForColabProfile(profile), JSON.stringify({
     ...collection,
     presets: collection.presets.map((preset) => ({
       ...preset,
-      settings: sanitizeColabPresetSettings(profile, preset.settings as ColabVideoPresetSettings),
+      settings: sanitizeColabPresetSettings(
+        profile,
+        preset.settings as ColabVideoPresetSettings,
+        allowedLoras,
+      ),
     })),
   }));
 }
@@ -460,21 +513,25 @@ export function colabPresetNodePatch(settings: ColabVideoPresetSettings) {
   };
 }
 
+function isColabProfileId(value: string | undefined): value is ColabProfileId {
+  return value === "dasiwa" || value === "cobijada" || value === "triprism_turbofusion";
+}
+
 export function resolveColabProfileForSnapshot(
   workflowModuleRevision: string | undefined,
   diffusionModelName: string | undefined,
   activeProfile?: ColabProfileId | null,
   fallbackDraft?: ColabProfileOption,
 ): ColabProfileId {
-  if (activeProfile === "dasiwa" || activeProfile === "cobijada") return activeProfile;
-  if (workflowModuleRevision === "dasiwa" || workflowModuleRevision === "cobijada") {
+  if (activeProfile && isColabProfileId(activeProfile)) return activeProfile;
+  if (isColabProfileId(workflowModuleRevision)) {
     return workflowModuleRevision;
   }
   const normalizedModel = (diffusionModelName ?? "").trim().replace(/\\/g, "/").toLowerCase();
   for (const [profile, model] of Object.entries(COLAB_PROFILE_MODELS) as Array<[ColabProfileId, string]>) {
     if (model.toLowerCase() === normalizedModel) return profile;
   }
-  return fallbackDraft === "cobijada" ? "cobijada" : "dasiwa";
+  return fallbackDraft && isColabProfileId(fallbackDraft) ? fallbackDraft : "dasiwa";
 }
 
 export function colabGeneratedVideoWorkflowLabel(
@@ -482,7 +539,7 @@ export function colabGeneratedVideoWorkflowLabel(
   workflowModuleRevision?: string,
 ): string | null {
   if (workflowModuleId !== COLAB_WORKFLOW_MODULE_ID) return null;
-  if (workflowModuleRevision === "dasiwa" || workflowModuleRevision === "cobijada") {
+  if (isColabProfileId(workflowModuleRevision)) {
     return `Colab 专用 · ${COLAB_PROFILE_LABELS[workflowModuleRevision]} (Fla V3.1 1采 SS)`;
   }
   return COLAB_WORKFLOW_DEFAULT_LABEL;

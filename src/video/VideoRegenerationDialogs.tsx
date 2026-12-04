@@ -350,11 +350,13 @@ export function VideoRegenerationDialogs({
               <div className="video-regeneration-header-lora">
                 <SettingsSelect
                   title={selectedPrimaryLora || "不使用 LoRA"}
-                  value={videoRegenerationDraft.loraBypassed ? "" : catalogPrimaryLora ?? selectedPrimaryLora}
+                  value={videoRegenerationDraft.loraBypassed
+                    ? ""
+                    : (colabProfile ? (catalogPrimaryLora ?? "") : (catalogPrimaryLora ?? selectedPrimaryLora))}
                   ariaLabel="重新生成1采 LoRA"
                   options={[
                     { value: "", label: "不使用 LoRA" },
-                    ...(selectedPrimaryLora && !catalogPrimaryLora ? [{
+                    ...(!colabProfile && selectedPrimaryLora && !catalogPrimaryLora ? [{
                       value: selectedPrimaryLora,
                       label: `${h3LoraDisplayName(selectedPrimaryLora)}（当前目录未找到）`,
                     }] : []),

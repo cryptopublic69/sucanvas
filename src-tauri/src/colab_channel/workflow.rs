@@ -17,13 +17,17 @@ use crate::{
 pub const COLAB_WORKFLOW_LABEL: &str = "Colab 专用 · Fla全能参考 V3.1 (1采 SS)";
 pub const COLAB_DASIWA_PROFILE: &str = "dasiwa";
 pub const COLAB_COBIJADA_PROFILE: &str = "cobijada";
+pub const COLAB_TRIPRISM_PROFILE: &str = "triprism_turbofusion";
 pub const COLAB_DASIWA_MODEL: &str =
     "MinimaxH3/dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_int8_row-wise_convrot_runtime_mixed.safetensors";
 pub const COLAB_COBIJADA_MODEL: &str =
     "MinimaxH3/Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors";
-pub const COLAB_ALLOWED_LORAS: [&str; 2] = [
+pub const COLAB_TRIPRISM_MODEL: &str =
+    "MinimaxH3/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors";
+pub const COLAB_ALLOWED_LORAS: [&str; 3] = [
     "MinimaxH3/pika_h3_flex_fl2va_comfy_bf16.safetensors",
     "MinimaxH3/MysticXXX_MMH3-V1.safetensors",
+    "MinimaxH3/H3_VBVR_Pro-V2.safetensors",
 ];
 pub const COLAB_DEFAULT_SAMPLER: &str = H3_DEFAULT_SAMPLER;
 pub const COLAB_FALLBACK_SAMPLERS: &[&str] = H3_FALLBACK_SAMPLERS;
@@ -39,7 +43,7 @@ pub struct ColabProfileSpec {
     pub diffusion_model_name: &'static str,
 }
 
-/// Resolves one of the two locked Colab notebook profiles (`dasiwa` / `cobijada`).
+/// Resolves one of the three locked Colab notebook profiles (`dasiwa` / `cobijada` / `triprism_turbofusion`).
 pub fn colab_profile_spec(id: &str) -> Option<ColabProfileSpec> {
     match id.trim().to_ascii_lowercase().as_str() {
         COLAB_DASIWA_PROFILE => Some(ColabProfileSpec {
@@ -52,6 +56,11 @@ pub fn colab_profile_spec(id: &str) -> Option<ColabProfileSpec> {
             label: "Cobijada",
             diffusion_model_name: COLAB_COBIJADA_MODEL,
         }),
+        COLAB_TRIPRISM_PROFILE => Some(ColabProfileSpec {
+            id: COLAB_TRIPRISM_PROFILE,
+            label: "TriPRISM-TurboFusion",
+            diffusion_model_name: COLAB_TRIPRISM_MODEL,
+        }),
         _ => None,
     }
 }
@@ -59,13 +68,48 @@ pub fn colab_profile_spec(id: &str) -> Option<ColabProfileSpec> {
 /// Infers a Colab profile from a locked base UNet model name.
 pub fn colab_profile_for_model(model_name: &str) -> Option<ColabProfileSpec> {
     let normalized = model_name.trim().replace('\\', "/");
-    [COLAB_DASIWA_PROFILE, COLAB_COBIJADA_PROFILE]
-        .into_iter()
-        .filter_map(colab_profile_spec)
-        .find(|spec| normalized.eq_ignore_ascii_case(spec.diffusion_model_name))
+    [
+        COLAB_DASIWA_PROFILE,
+        COLAB_COBIJADA_PROFILE,
+        COLAB_TRIPRISM_PROFILE,
+    ]
+    .into_iter()
+    .filter_map(colab_profile_spec)
+    .find(|spec| normalized.eq_ignore_ascii_case(spec.diffusion_model_name))
 }
 
-/// Checks whether a LoRA path is one of the pre-warmed Colab NVMe LoRAs.
+/// Normalizes and deduplicates a list of startup-pulled Colab LoRA relative paths.
+pub fn normalize_colab_lora_list(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized_list = Vec::new();
+    for entry in raw {
+        let candidate = entry.trim().replace('\\', "/");
+        if candidate.is_empty()
+            || candidate.starts_with('/')
+            || candidate.chars().any(char::is_control)
+            || candidate.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        let key = candidate.to_ascii_lowercase();
+        if seen.insert(key) {
+            normalized_list.push(candidate);
+        }
+    }
+    normalized_list
+}
+
+/// Checks whether a LoRA path is in the provided startup-pulled Colab LoRA allowlist.
+pub fn is_allowed_colab_lora_in(name: &str, allowed: &[String]) -> bool {
+    let normalized = name.trim().replace('\\', "/");
+    !normalized.is_empty()
+        && allowed
+            .iter()
+            .any(|item| normalized.eq_ignore_ascii_case(&item.trim().replace('\\', "/")))
+}
+
+/// Checks whether a LoRA path is one of the default pre-warmed Colab NVMe LoRAs.
+#[cfg(test)]
 pub fn is_allowed_colab_lora(name: &str) -> bool {
     let normalized = name.trim().replace('\\', "/");
     !normalized.is_empty()
@@ -170,32 +214,72 @@ pub fn colab_fla_reference_v3_adapter() -> WorkflowAdapter {
     }
 }
 
+fn format_colab_lora_hint(allowed: &[String]) -> String {
+    allowed
+        .iter()
+        .map(|item| {
+            let normalized = item.trim().replace('\\', "/");
+            normalized
+                .rsplit('/')
+                .next()
+                .unwrap_or(normalized.as_str())
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn validate_colab_lora_allowlist(
     lora_name: &str,
     lora_bypassed: bool,
     style_loras: Option<&[H3StyleLora]>,
     style_lora_name: &str,
     style_lora_bypassed: bool,
+    allowed_loras: Option<&[String]>,
 ) -> Result<(), String> {
-    let allowed_hint = "pika_h3_flex_fl2va_comfy_bf16.safetensors / MysticXXX_MMH3-V1.safetensors";
-    if !lora_bypassed && !is_allowed_colab_lora(lora_name) {
+    let fallback_allowed: Vec<String>;
+    let active_allowed: &[String] = match allowed_loras {
+        Some(list) => list,
+        None => {
+            fallback_allowed = COLAB_ALLOWED_LORAS
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect();
+            &fallback_allowed
+        }
+    };
+    let is_allowed = |name: &str| is_allowed_colab_lora_in(name, active_allowed);
+    let empty_msg = |label: &str| {
+        format!("当前 Colab 实例启动时未拉取任何可用 LoRA，{label}请开启 Bypass")
+    };
+    let allowed_hint = format_colab_lora_hint(active_allowed);
+    if !lora_bypassed && !is_allowed(lora_name) {
+        if active_allowed.is_empty() {
+            return Err(empty_msg("1采 LoRA "));
+        }
         return Err(format!(
-            "Colab 渠道 1采 LoRA 仅允许选择本地预热 LoRA（{allowed_hint}）"
+            "Colab 渠道 1采 LoRA 仅允许选择本实例启动拉取的 LoRA（{allowed_hint}）"
         ));
     }
     if let Some(styles) = style_loras {
         for (index, slot) in styles.iter().enumerate() {
-            if !slot.bypassed && !is_allowed_colab_lora(slot.name.trim()) {
+            if !slot.bypassed && !is_allowed(slot.name.trim()) {
+                if active_allowed.is_empty() {
+                    return Err(empty_msg(&format!("风格 LoRA {} ", index + 1)));
+                }
                 return Err(format!(
-                    "Colab 渠道风格 LoRA {} 仅允许选择本地预热 LoRA（{allowed_hint}）或开启 Bypass",
+                    "Colab 渠道风格 LoRA {} 仅允许选择本实例启动拉取的 LoRA（{allowed_hint}）或开启 Bypass",
                     index + 1
                 ));
             }
         }
     }
-    if !style_lora_bypassed && !is_allowed_colab_lora(style_lora_name) {
+    if !style_lora_bypassed && !is_allowed(style_lora_name) {
+        if active_allowed.is_empty() {
+            return Err(empty_msg("风格化 LoRA "));
+        }
         return Err(format!(
-            "Colab 渠道风格化 LoRA 仅允许选择本地预热 LoRA（{allowed_hint}）或开启 Bypass"
+            "Colab 渠道风格化 LoRA 仅允许选择本实例启动拉取的 LoRA（{allowed_hint}）或开启 Bypass"
         ));
     }
     Ok(())
@@ -215,7 +299,8 @@ pub(crate) fn prepare_colab_submission_input(
         return Err("Colab 渠道仅锁定 1采专用工作流，不支持 2采".to_owned());
     }
     let spec = colab_profile_spec(&input.colab_profile).ok_or_else(|| {
-        "未识别有效的 Colab 档位（请检查自动识别或手动选择 DaSiWa V5xs / Cobijada）".to_owned()
+        "未识别有效的 Colab 档位（请检查自动识别或手动选择 DaSiWa V5xs / Cobijada / TriPRISM-TurboFusion）"
+            .to_owned()
     })?;
     let sampler_name = normalize_colab_sampler(input.colab_sampler.as_deref())?;
     let scheduler_name = normalize_colab_scheduler(input.colab_scheduler.as_deref())?;
@@ -232,6 +317,7 @@ pub(crate) fn prepare_colab_submission_input(
         input.style_loras.as_deref(),
         &style_lora_name,
         style_lora_bypassed,
+        input.colab_allowed_loras.as_deref(),
     )?;
     input.diffusion_model_name = spec.diffusion_model_name.to_owned();
     input.secondary_lora_name = Some(String::new());
@@ -596,6 +682,13 @@ mod tests {
         let cobijada = colab_profile_spec("cobijada").unwrap();
         assert_eq!(cobijada.id, "cobijada");
         assert!(cobijada.diffusion_model_name.contains("Cobijada"));
+        let triprism = colab_profile_spec("TriPRISM_TurboFusion").unwrap();
+        assert_eq!(triprism.id, "triprism_turbofusion");
+        assert_eq!(triprism.diffusion_model_name, COLAB_TRIPRISM_MODEL);
+        assert_eq!(
+            colab_profile_for_model(COLAB_TRIPRISM_MODEL).map(|s| s.id),
+            Some("triprism_turbofusion")
+        );
         assert!(colab_profile_spec("unknown").is_none());
 
         assert!(is_allowed_colab_lora(
@@ -603,6 +696,9 @@ mod tests {
         ));
         assert!(is_allowed_colab_lora(
             "MinimaxH3/MysticXXX_MMH3-V1.safetensors"
+        ));
+        assert!(is_allowed_colab_lora(
+            "MinimaxH3/H3_VBVR_Pro-V2.safetensors"
         ));
         assert!(!is_allowed_colab_lora(
             "MinimaxH3/some_drive_only_lora.safetensors"
@@ -621,6 +717,7 @@ mod tests {
             Some(&styles),
             "",
             true,
+            None,
         )
         .is_ok());
 
@@ -637,8 +734,47 @@ mod tests {
             Some(&foreign),
             "",
             true,
+            None,
         )
         .is_err());
+
+        let startup_only = vec!["MinimaxH3/CustomStartupLora.safetensors".to_owned()];
+        assert!(validate_colab_lora_allowlist(
+            "MinimaxH3/CustomStartupLora.safetensors",
+            false,
+            None,
+            "",
+            true,
+            Some(&startup_only),
+        )
+        .is_ok());
+        assert!(validate_colab_lora_allowlist(
+            "MinimaxH3/pika_h3_flex_fl2va_comfy_bf16.safetensors",
+            false,
+            None,
+            "",
+            true,
+            Some(&startup_only),
+        )
+        .is_err());
+        assert!(validate_colab_lora_allowlist(
+            "MinimaxH3/pika_h3_flex_fl2va_comfy_bf16.safetensors",
+            false,
+            None,
+            "",
+            true,
+            Some(&[]),
+        )
+        .is_err());
+        assert!(validate_colab_lora_allowlist(
+            "",
+            true,
+            None,
+            "",
+            true,
+            Some(&[]),
+        )
+        .is_ok());
 
         let bindings = colab_fla_reference_v3_bindings();
         let mut workflow: Value = serde_json::from_str(COLAB_FLA_V3_WORKFLOW_JSON).unwrap();
@@ -812,5 +948,44 @@ mod tests {
 
         let mut invalid_long = make_input(json!("a".repeat(129)), Value::Null);
         assert!(prepare_colab_submission_input(&mut invalid_long).is_err());
+
+        let mut custom_startup_input: ComfySubmitInput = serde_json::from_value(json!({
+            "serverUrl": "https://canvas.example/api/comfy-colab",
+            "workflowPath": "",
+            "clientId": "test-client",
+            "prompt": "test prompt",
+            "seedMode": "fixed",
+            "seed": "42",
+            "durationSeconds": 10.0,
+            "primaryResolutionMegapixels": 0.8,
+            "secondaryResolutionMegapixels": 0.5,
+            "secondarySamplingEnabled": false,
+            "loraName": "MinimaxH3/H3_VBVR_Pro-V2.safetensors",
+            "colabMode": true,
+            "colabProfile": "triprism_turbofusion",
+            "colabAllowedLoras": ["MinimaxH3/H3_VBVR_Pro-V2.safetensors"]
+        }))
+        .unwrap();
+        assert!(prepare_colab_submission_input(&mut custom_startup_input).is_ok());
+        assert_eq!(custom_startup_input.diffusion_model_name, COLAB_TRIPRISM_MODEL);
+
+        let mut non_startup_rejected: ComfySubmitInput = serde_json::from_value(json!({
+            "serverUrl": "https://canvas.example/api/comfy-colab",
+            "workflowPath": "",
+            "clientId": "test-client",
+            "prompt": "test prompt",
+            "seedMode": "fixed",
+            "seed": "42",
+            "durationSeconds": 10.0,
+            "primaryResolutionMegapixels": 0.8,
+            "secondaryResolutionMegapixels": 0.5,
+            "secondarySamplingEnabled": false,
+            "loraName": COLAB_ALLOWED_LORAS[0],
+            "colabMode": true,
+            "colabProfile": "triprism_turbofusion",
+            "colabAllowedLoras": ["MinimaxH3/H3_VBVR_Pro-V2.safetensors"]
+        }))
+        .unwrap();
+        assert!(prepare_colab_submission_input(&mut non_startup_rejected).is_err());
     }
 }

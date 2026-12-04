@@ -29,7 +29,7 @@ pub fn validate_profile(value: &str) -> Result<(), String> {
     if value.is_empty() || workflow::colab_profile_spec(value).is_some() {
         Ok(())
     } else {
-        Err("Colab 档位只能为空（自动识别）、dasiwa 或 cobijada".into())
+        Err("Colab 档位只能为空（自动识别）、dasiwa、cobijada 或 triprism_turbofusion".into())
     }
 }
 

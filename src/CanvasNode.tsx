@@ -50,7 +50,6 @@ import {
 } from "./video/videoRegenerationPresets";
 import type { VideoRegenerationPresetCollection } from "./video/videoRegenerationPresets";
 import {
-  COLAB_ALLOWED_LORAS,
   COLAB_CHANNEL_ENABLED,
   COLAB_PROFILE_MODELS,
   ColabLockedModelField,
@@ -69,6 +68,7 @@ import {
   colabSchedulerFromValue,
   h3SamplerFromContent,
   h3SchedulerFromContent,
+  resolveColabAllowedLoras,
   type ColabNodeContext,
   type ColabProfileId,
   type ColabVideoPresetSettings,
@@ -5221,9 +5221,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
       : (colab?.diffusionModelOptions ?? []))
     : h3DiffusionModelOptions;
   const activeH3LoraOptions = isColabChannel
-    ? (colab?.profileStatus?.allowedLoras?.length
-      ? colab.profileStatus.allowedLoras
-      : (colab?.loraOptions.length ? colab.loraOptions : [...COLAB_ALLOWED_LORAS]))
+    ? resolveColabAllowedLoras(colab?.profileStatus, colab?.loraOptions)
     : h3LoraOptions;
   const selectedDiffusionModelOption = activeH3DiffusionModelOptions.find(
     (model) => sameH3DiffusionModelName(model, nodeDiffusionModelOverride),
@@ -9482,7 +9480,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               <button
                 type="button"
                 className="nodrag video-lora-select-toggle"
-              disabled={!selectableH3Loras.length}
+              disabled={!selectableH3Loras.length && h3LoraBypassed}
                 aria-label="1采 LoRA"
                 aria-haspopup="menu"
                 aria-expanded={loraMenuOpen}
@@ -9514,7 +9512,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                     aria-checked={h3LoraBypassed}
                     className={h3LoraBypassed ? "is-active" : ""}
                     onClick={() => {
-                      onH3LoraPreferenceChange({ loraName: "", loraBypassed: true });
+                      if (!isColabChannel) onH3LoraPreferenceChange({ loraName: "", loraBypassed: true });
                       onChange(id, {
                         content: {
                           ...record.content,
@@ -9538,7 +9536,9 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                       className={!h3LoraBypassed && sameH3LoraName(h3LoraName, lora) ? "is-active" : ""}
                       title={lora}
                       onClick={() => {
-                        onH3LoraPreferenceChange({ loraName: lora, loraStrength: h3LoraStrength, loraBypassed: false });
+                        if (!isColabChannel) {
+                          onH3LoraPreferenceChange({ loraName: lora, loraStrength: h3LoraStrength, loraBypassed: false });
+                        }
                         onChange(id, {
                           content: {
                             ...record.content,
@@ -9566,7 +9566,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
                 displayDecimals={2}
                 ariaLabel="手动输入1采 LoRA 权重"
                 onChange={(loraStrength) => {
-                  onH3LoraPreferenceChange({ loraName: h3LoraName, loraStrength });
+                  if (!isColabChannel) onH3LoraPreferenceChange({ loraName: h3LoraName, loraStrength });
                   onChange(id, {
                     content: {
                       ...record.content,
@@ -9664,7 +9664,7 @@ function CanvasNode({ id, data, selected }: NodeProps<CanvasFlowNode>) {
               )}
           <StyleLoraEditor slots={styleLoras} options={selectableH3Loras} hasSecondStage={false}
             onChange={(slots) => {
-              onH3LoraPreferenceChange({ styleLoras: slots });
+              if (!isColabChannel) onH3LoraPreferenceChange({ styleLoras: slots });
               onChange(id, { content: { ...record.content, generationStyleLoras: slots, status: "idle", validationMessage: "" } });
             }}
           />

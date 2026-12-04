@@ -49,6 +49,7 @@ export function ColabSettingsSection({
             <option value="">自动识别（推荐）</option>
             <option value="dasiwa">DaSiWa V5xs</option>
             <option value="cobijada">Cobijada</option>
+            <option value="triprism_turbofusion">TriPRISM-TurboFusion</option>
           </select>
           <button
             type="button"
@@ -64,9 +65,9 @@ export function ColabSettingsSection({
         <small>
           {status?.configured
             ? status.available
-              ? `当前实例在线：${status.label}（${status.source === "detected" ? "已自动识别" : "使用手动兜底"} · ${status.diffusionModelName.split("/").pop()}）`
+              ? `当前实例在线：${status.label}（${status.source === "detected" ? "已自动识别" : "使用手动兜底"} · ${status.diffusionModelName.split("/").pop()} · ${status.allowedLoras.length} 个启动 LoRA）`
               : `状态：${status.error ?? "当前实例不可用"}`
-            : "默认自动读取 Colab 笔记本写入的身份文件；旧版实例可手动指定 DaSiWa V5xs 或 Cobijada。仅管理员可配置 Colab 地址，所有成员在实例在线时可使用。"}
+            : "默认自动读取 Colab 笔记本写入的身份文件；旧版实例可手动指定 DaSiWa V5xs / Cobijada / TriPRISM-TurboFusion。仅管理员可配置 Colab 地址，所有成员在实例在线时可使用。"}
         </small>
       </label>
     </>

@@ -1,6 +1,6 @@
 use super::workflow::{
-    colab_profile_for_model, colab_profile_spec, ColabProfileSpec, COLAB_ALLOWED_LORAS,
-    COLAB_FALLBACK_SAMPLERS, COLAB_FALLBACK_SCHEDULERS, COLAB_WORKFLOW_LABEL,
+    colab_profile_for_model, colab_profile_spec, normalize_colab_lora_list, ColabProfileSpec,
+    COLAB_ALLOWED_LORAS, COLAB_FALLBACK_SAMPLERS, COLAB_FALLBACK_SCHEDULERS, COLAB_WORKFLOW_LABEL,
 };
 use super::COLAB_OUTPUTS_DIR;
 use crate::{
@@ -147,7 +147,7 @@ pub(crate) async fn prepare_rpc_args(
         }
         let Some(effective_profile) = profile.effective_profile else {
             let message = profile.error.unwrap_or_else(|| {
-                "未能识别当前 Colab 档位（请管理员在基础设置中选择 DaSiWa V5xs 或 Cobijada）"
+                "未能识别当前 Colab 档位（请管理员在基础设置中选择 DaSiWa V5xs、Cobijada 或 TriPRISM-TurboFusion）"
                     .to_owned()
             });
             return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))));
@@ -159,6 +159,7 @@ pub(crate) async fn prepare_rpc_args(
                 "diffusionModelName".to_owned(),
                 Value::String(profile.diffusion_model_name),
             );
+            obj.insert("colabAllowedLoras".to_owned(), json!(profile.allowed_loras));
             obj.insert("workflowModuleId".to_owned(), Value::Null);
             obj.insert("workflowPath".to_owned(), Value::String(String::new()));
             obj.insert("secondarySamplingEnabled".to_owned(), Value::Bool(false));
@@ -249,6 +250,7 @@ fn resolve_colab_profile_status(
     reachable: bool,
     selected_profile: &str,
     detected_spec: Option<ColabProfileSpec>,
+    detected_loras: Option<Vec<String>>,
     live_samplers: Vec<String>,
     live_schedulers: Vec<String>,
 ) -> ColabProfileStatus {
@@ -256,7 +258,11 @@ fn resolve_colab_profile_status(
     let selected = manual_spec
         .map(|spec| spec.id.to_owned())
         .unwrap_or_default();
-    let allowed_loras = colab_allowed_loras_vec();
+    let allowed_loras = if reachable {
+        detected_loras.unwrap_or_else(colab_allowed_loras_vec)
+    } else {
+        colab_allowed_loras_vec()
+    };
     let sampler_options = if live_samplers.is_empty() {
         colab_fallback_samplers_vec()
     } else {
@@ -369,22 +375,37 @@ fn resolve_colab_profile_status(
         sampler_options,
         scheduler_options,
         error: Some(
-            "已连接 Colab，但未能识别档位（请管理员在基础设置中手动选择 DaSiWa V5xs 或 Cobijada）"
+            "已连接 Colab，但未能识别档位（请管理员在基础设置中手动选择 DaSiWa V5xs、Cobijada 或 TriPRISM-TurboFusion）"
                 .to_owned(),
         ),
     }
 }
 
-fn parse_profile_marker(value: &Value) -> Option<ColabProfileSpec> {
-    let obj = value.as_object()?;
-    obj.get("profile")
+fn parse_profile_marker(value: &Value) -> (Option<ColabProfileSpec>, Option<Vec<String>>) {
+    let Some(obj) = value.as_object() else {
+        return (None, None);
+    };
+    let spec = obj
+        .get("profile")
         .and_then(Value::as_str)
         .and_then(colab_profile_spec)
         .or_else(|| {
             obj.get("diffusionModel")
                 .and_then(Value::as_str)
                 .and_then(colab_profile_for_model)
-        })
+        });
+    let loras = obj
+        .get("loras")
+        .and_then(Value::as_array)
+        .map(|items| {
+            let raw: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            normalize_colab_lora_list(&raw)
+        });
+    (spec, loras)
 }
 
 async fn fetch_colab_object_choices(
@@ -409,10 +430,16 @@ async fn fetch_colab_object_choices(
 async fn probe_live_colab(
     base_url: &str,
     include_samplers: bool,
-) -> (bool, Option<ColabProfileSpec>, Vec<String>, Vec<String>) {
+) -> (
+    bool,
+    Option<ColabProfileSpec>,
+    Option<Vec<String>>,
+    Vec<String>,
+    Vec<String>,
+) {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return (false, None, Vec::new(), Vec::new());
+        return (false, None, None, Vec::new(), Vec::new());
     }
     let Ok(client) = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
@@ -420,19 +447,20 @@ async fn probe_live_colab(
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
-        return (false, None, Vec::new(), Vec::new());
+        return (false, None, None, Vec::new(), Vec::new());
     };
 
     let marker_url = format!("{base}/api/userdata/sucanvas_colab_profile.json");
     let mut reachable = false;
     let mut detected = None;
+    let mut detected_loras = None;
 
     match client.get(&marker_url).send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(json) = resp.json::<Value>().await {
                 if json.is_object() {
                     reachable = true;
-                    detected = parse_profile_marker(&json);
+                    (detected, detected_loras) = parse_profile_marker(&json);
                 }
             }
         }
@@ -460,7 +488,13 @@ async fn probe_live_colab(
         (Vec::new(), Vec::new())
     };
 
-    (reachable, detected, sampler_options, scheduler_options)
+    (
+        reachable,
+        detected,
+        detected_loras,
+        sampler_options,
+        scheduler_options,
+    )
 }
 
 /// Probes the configured Colab ComfyUI instance for live reachability and active model profile.
@@ -472,17 +506,19 @@ pub async fn inspect_colab_profile(state: &WebState, include_samplers: bool) -> 
             false,
             &state.config.colab_profile,
             None,
+            None,
             Vec::new(),
             Vec::new(),
         );
     }
-    let (reachable, detected, sampler_options, scheduler_options) =
+    let (reachable, detected, detected_loras, sampler_options, scheduler_options) =
         probe_live_colab(url, include_samplers).await;
     resolve_colab_profile_status(
         true,
         reachable,
         &state.config.colab_profile,
         detected,
+        detected_loras,
         sampler_options,
         scheduler_options,
     )
@@ -1263,6 +1299,7 @@ mod tests {
             false,
             "dasiwa",
             None,
+            None,
             Vec::new(),
             Vec::new(),
         );
@@ -1280,20 +1317,27 @@ mod tests {
             false,
             "dasiwa",
             Some(dasiwa),
+            Some(vec!["MinimaxH3/only_startup.safetensors".to_owned()]),
             Vec::new(),
             Vec::new(),
         );
         assert!(offline.configured);
         assert!(!offline.reachable);
         assert!(!offline.available);
+        assert_eq!(offline.allowed_loras, colab_allowed_loras_vec());
 
         let live_samplers = vec!["euler".to_owned(), "lcm".to_owned(), "dpmpp_2m".to_owned()];
         let live_schedulers = vec!["simple".to_owned(), "beta".to_owned()];
+        let startup_loras = vec![
+            "MinimaxH3/H3_VBVR_Pro-V2.safetensors".to_owned(),
+            "MinimaxH3/StartupOnly.safetensors".to_owned(),
+        ];
         let detected = resolve_colab_profile_status(
             true,
             true,
             "cobijada",
             Some(dasiwa),
+            Some(startup_loras.clone()),
             live_samplers.clone(),
             live_schedulers.clone(),
         );
@@ -1301,6 +1345,7 @@ mod tests {
         assert_eq!(detected.source, "detected");
         assert_eq!(detected.effective_profile.as_deref(), Some("dasiwa"));
         assert_eq!(detected.diffusion_model_name, dasiwa.diffusion_model_name);
+        assert_eq!(detected.allowed_loras, startup_loras);
         assert_eq!(detected.sampler_options, live_samplers);
         assert_eq!(detected.scheduler_options, live_schedulers);
 
@@ -1309,6 +1354,7 @@ mod tests {
             true,
             "cobijada",
             None,
+            None,
             Vec::new(),
             Vec::new(),
         );
@@ -1316,18 +1362,45 @@ mod tests {
         assert_eq!(manual.source, "manual");
         assert_eq!(manual.effective_profile.as_deref(), Some("cobijada"));
         assert_eq!(manual.diffusion_model_name, cobijada.diffusion_model_name);
+        assert_eq!(manual.allowed_loras, colab_allowed_loras_vec());
 
         let unresolved = resolve_colab_profile_status(
             true,
             true,
             "",
             None,
+            Some(Vec::new()),
             Vec::new(),
             Vec::new(),
         );
         assert!(unresolved.reachable);
         assert!(!unresolved.available);
         assert!(unresolved.effective_profile.is_none());
+        assert!(unresolved.allowed_loras.is_empty());
+
+        let (tp_spec, tp_loras) = parse_profile_marker(&json!({
+            "profile": "triprism_turbofusion",
+            "loras": [
+                r"MinimaxH3\H3_VBVR_Pro-V2.safetensors",
+                "MinimaxH3/H3_VBVR_Pro-V2.safetensors",
+                "../bad.safetensors",
+                "MinimaxH3/MysticXXX_MMH3-V1.safetensors"
+            ]
+        }));
+        assert_eq!(tp_spec.map(|s| s.id), Some("triprism_turbofusion"));
+        assert_eq!(
+            tp_loras,
+            Some(vec![
+                "MinimaxH3/H3_VBVR_Pro-V2.safetensors".to_owned(),
+                "MinimaxH3/MysticXXX_MMH3-V1.safetensors".to_owned(),
+            ])
+        );
+
+        let (legacy_spec, legacy_loras) = parse_profile_marker(&json!({
+            "profile": "dasiwa"
+        }));
+        assert_eq!(legacy_spec.map(|s| s.id), Some("dasiwa"));
+        assert_eq!(legacy_loras, None);
     }
 
     #[test]

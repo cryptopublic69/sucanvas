@@ -8,6 +8,7 @@ import {
   COLAB_FALLBACK_SCHEDULERS,
   emptyColabVideoPresetsByProfile,
   loadColabVideoPresets,
+  resolveColabAllowedLoras,
   saveColabVideoPresets,
 } from "./presets";
 import type {
@@ -26,6 +27,7 @@ const EMPTY_COLLECTION: VideoRegenerationPresetCollection = { presets: [], defau
 const DISABLED_PRESETS_BY_PROFILE: Record<ColabProfileId, VideoRegenerationPresetCollection> = {
   dasiwa: EMPTY_COLLECTION,
   cobijada: EMPTY_COLLECTION,
+  triprism_turbofusion: EMPTY_COLLECTION,
 };
 
 export const DISABLED_COLAB_NODE_CONTEXT: ColabNodeContext = {
@@ -64,6 +66,7 @@ export function useColabChannelState({
   const active = enabled && import.meta.env.MODE === "web";
   const parseSettingsRef = useRef(parseSettings);
   parseSettingsRef.current = parseSettings;
+  const allowedLorasRef = useRef<string[]>([...COLAB_ALLOWED_LORAS]);
 
   const [comfyUrlDraft, setComfyUrlDraft] = useState("");
   const [ssPasswordDraft, setSsPasswordDraft] = useState("");
@@ -113,11 +116,16 @@ export function useColabChannelState({
       if (window.localStorage.getItem(CONFIGURED_STORAGE_KEY) !== nextConfiguredFlag) {
         window.localStorage.setItem(CONFIGURED_STORAGE_KEY, nextConfiguredFlag);
       }
-      const allowedLoras = status.allowedLoras?.length
-        ? status.allowedLoras
-        : [...COLAB_ALLOWED_LORAS];
+      const allowedLoras = resolveColabAllowedLoras(status);
+      const lorasChanged = !sameAssetList(allowedLorasRef.current, allowedLoras);
+      allowedLorasRef.current = allowedLoras;
       setLoraOptions((current) => (sameAssetList(current, allowedLoras) ? current : allowedLoras));
       setLoraCatalogLoaded(true);
+      if (lorasChanged) {
+        setPresetsByProfile(
+          emptyColabVideoPresetsByProfile(window.localStorage, parseSettingsRef.current, allowedLoras),
+        );
+      }
       const lockedModels = status.diffusionModelName ? [status.diffusionModelName] : [];
       setDiffusionModelOptions((current) => (
         sameAssetList(current, lockedModels) ? current : lockedModels
@@ -224,7 +232,12 @@ export function useColabChannelState({
   }, [active, comfyUrlDraft, profileDraft, ssPasswordDraft]);
 
   const loadProfilePresets = useCallback((profile: ColabProfileId) => {
-    const loaded = loadColabVideoPresets(window.localStorage, profile, parseSettingsRef.current);
+    const loaded = loadColabVideoPresets(
+      window.localStorage,
+      profile,
+      parseSettingsRef.current,
+      allowedLorasRef.current,
+    );
     setPresetsByProfile((current) => ({ ...current, [profile]: loaded }));
     return loaded;
   }, []);
@@ -233,8 +246,13 @@ export function useColabChannelState({
     profile: ColabProfileId,
     collection: VideoRegenerationPresetCollection,
   ) => {
-    saveColabVideoPresets(window.localStorage, profile, collection);
-    const synced = loadColabVideoPresets(window.localStorage, profile, parseSettingsRef.current);
+    saveColabVideoPresets(window.localStorage, profile, collection, allowedLorasRef.current);
+    const synced = loadColabVideoPresets(
+      window.localStorage,
+      profile,
+      parseSettingsRef.current,
+      allowedLorasRef.current,
+    );
     setPresetsByProfile((current) => ({ ...current, [profile]: synced }));
     return synced;
   }, []);

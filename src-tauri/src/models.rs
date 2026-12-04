@@ -768,6 +768,9 @@ pub struct ComfySubmitInput {
     #[cfg_attr(not(feature = "colab-channel"), allow(dead_code))]
     pub colab_scheduler: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(feature = "colab-channel"), allow(dead_code))]
+    pub colab_allowed_loras: Option<Vec<String>>,
+    #[serde(default)]
     pub sampler_name: Option<String>,
     #[serde(default)]
     pub scheduler: Option<String>,

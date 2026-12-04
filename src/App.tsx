@@ -48,7 +48,6 @@ import {
 } from "./video/videoRegenerationPresets";
 import type { VideoRegenerationPresetCollection, VideoRegenerationSettings } from "./video/videoRegenerationPresets";
 import {
-  COLAB_ALLOWED_LORAS,
   COLAB_CHANNEL_ENABLED,
   COLAB_LIVE_PREVIEW_NODE_ID,
   COLAB_PROFILE_LABELS,
@@ -70,6 +69,7 @@ import {
   h3SchedulerFromContent,
   h3SchedulerFromValue,
   isAllowedColabLoraName,
+  resolveColabAllowedLoras,
   resolveColabProfileForSnapshot,
   useColabChannel,
   withColabSamplerSetting,
@@ -642,6 +642,10 @@ function CanvasWorkspace() {
     comfyConnectionRevision,
     parseSettings: videoRegenerationSettingsFromValue,
   });
+  const activeColabAllowedLoras = useMemo(
+    () => resolveColabAllowedLoras(colab.profileStatus, colab.loraOptions),
+    [colab.loraOptions, colab.profileStatus],
+  );
   const externalProviders = useExternalProviders({
     enabled: import.meta.env.MODE === "web",
     authenticated: Boolean(accessUser),
@@ -4940,7 +4944,7 @@ function CanvasWorkspace() {
     const targetServerUrl = comfyServerUrlForChannel(executionChannel);
     const activeLoraCatalogLoaded = executionChannel === "colab" ? colab.loraCatalogLoaded : h3LoraCatalogLoaded;
     const activeLoraOptions = executionChannel === "colab"
-      ? (colab.profileStatus?.allowedLoras?.length ? colab.profileStatus.allowedLoras : [...COLAB_ALLOWED_LORAS])
+      ? activeColabAllowedLoras
       : h3LoraOptions;
     const activeDiffusionCatalogLoaded = executionChannel === "colab"
       ? colab.diffusionModelCatalogLoaded
@@ -4952,11 +4956,11 @@ function CanvasWorkspace() {
       (executionChannel === "colab" || activeLoraCatalogLoaded)
       && !snapshot.loraBypassed
       && !(executionChannel === "colab"
-        ? isAllowedColabLoraName(snapshot.loraName)
+        ? isAllowedColabLoraName(snapshot.loraName, activeLoraOptions)
         : activeLoraOptions.some((lora) => sameH3LoraName(lora, snapshot.loraName)))
     ) {
       const message = executionChannel === "colab"
-        ? "Colab 渠道 1采 LoRA 仅允许选择本地预热的 LoRA 或开启 Bypass"
+        ? "Colab 渠道 1采 LoRA 仅允许选择本实例启动拉取的 LoRA 或开启 Bypass"
         : activeLoraOptions.length
           ? "所选 LoRA 已不在 MinimaxH3 目录中，请重新选择"
           : "MinimaxH3 目录中没有可用 LoRA，请添加 LoRA 或开启 Bypass";
@@ -4985,12 +4989,12 @@ function CanvasWorkspace() {
       (executionChannel === "colab" || activeLoraCatalogLoaded)
       && snapshot.styleLoras.some((slot) => !slot.bypassed && !(
         executionChannel === "colab"
-          ? isAllowedColabLoraName(slot.name)
+          ? isAllowedColabLoraName(slot.name, activeLoraOptions)
           : activeLoraOptions.some((lora) => sameH3LoraName(lora, slot.name))
       ))
     ) {
       const message = executionChannel === "colab"
-        ? "Colab 渠道风格 LoRA 仅允许选择本地预热的 LoRA 或开启 Bypass"
+        ? "Colab 渠道风格 LoRA 仅允许选择本实例启动拉取的 LoRA 或开启 Bypass"
         : activeLoraOptions.length
           ? "所选风格化 LoRA 已不在 MinimaxH3 目录中，请重新选择"
           : "MinimaxH3 目录中没有可用风格化 LoRA，请添加 LoRA 或开启 Bypass";
@@ -5397,7 +5401,7 @@ function CanvasWorkspace() {
       if (!preserveComfyTaskRecord) forgetComfyTask(clientId);
       unregisterComfyTask(targetId, clientId);
     }
-  }, [changeNode, clearGenerationLivePreview, colab.available, colab.configured, colab.diffusionModelCatalogLoaded, colab.diffusionModelOptions, colab.enabled, colab.loraCatalogLoaded, colab.presetsByProfile, colab.profileStatus, comfyServerUrlForChannel, completeGenerationPlaceholder, createGenerationPlaceholder, finalizeGenerationPlaceholder, flushNodePatches, flushVideoGenerationInputs, forgetComfyTask, generatedPreviewHeightForAspectRatio, generationSnapshotForGenerator, h3DiffusionModelCatalogLoaded, h3DiffusionModelOptions, h3LoraCatalogLoaded, h3LoraOptions, registerComfyTask, rememberComfyTask, reportError, setEdges, setNodes, showGenerationLivePreview, showGlobalNotice, unregisterComfyTask, updateGenerationPlaceholder, workflowModuleDefaults, workflowModules]);
+  }, [activeColabAllowedLoras, changeNode, clearGenerationLivePreview, colab.available, colab.configured, colab.diffusionModelCatalogLoaded, colab.diffusionModelOptions, colab.enabled, colab.loraCatalogLoaded, colab.presetsByProfile, colab.profileStatus, comfyServerUrlForChannel, completeGenerationPlaceholder, createGenerationPlaceholder, finalizeGenerationPlaceholder, flushNodePatches, flushVideoGenerationInputs, forgetComfyTask, generatedPreviewHeightForAspectRatio, generationSnapshotForGenerator, h3DiffusionModelCatalogLoaded, h3DiffusionModelOptions, h3LoraCatalogLoaded, h3LoraOptions, registerComfyTask, rememberComfyTask, reportError, setEdges, setNodes, showGenerationLivePreview, showGlobalNotice, unregisterComfyTask, updateGenerationPlaceholder, workflowModuleDefaults, workflowModules]);
 
   const executeVideoNodeBatch = useCallback(async (targetId: string) => {
     const targetNode = nodesSnapshot.current.find((node) => node.id === targetId);
@@ -5807,14 +5811,18 @@ function CanvasWorkspace() {
     setVideoRegenerationInformationOpen(false);
     const colabDefaults = colabProfile ? colabWorkflowDefaultSettings(colabProfile) : null;
     const initialLoraName = colabProfile
-      ? (isAllowedColabLoraName(snapshot.loraName) ? snapshot.loraName : colabDefaults!.loraName!)
+      ? (isAllowedColabLoraName(snapshot.loraName, activeColabAllowedLoras)
+        ? snapshot.loraName
+        : (activeColabAllowedLoras[0] ?? colabDefaults!.loraName ?? ""))
       : snapshot.loraName;
     const initialLoraBypassed = colabProfile
-      ? (isAllowedColabLoraName(snapshot.loraName) ? snapshot.loraBypassed : !snapshot.loraName.trim())
+      ? (isAllowedColabLoraName(snapshot.loraName, activeColabAllowedLoras)
+        ? snapshot.loraBypassed
+        : (activeColabAllowedLoras.length === 0 || !snapshot.loraName.trim()))
       : snapshot.loraBypassed;
     const initialStyleLoras = colabProfile
       ? snapshot.styleLoras
-        .filter((slot) => isAllowedColabLoraName(slot.name))
+        .filter((slot) => isAllowedColabLoraName(slot.name, activeColabAllowedLoras))
         .map((slot) => ({ ...slot, applyToSecondary: false, applyToSecondPass: false }))
       : snapshot.styleLoras.map((slot) => ({ ...slot }));
     const draft: VideoRegenerationDraft = {
@@ -5902,7 +5910,7 @@ function CanvasWorkspace() {
     setSelectedVideoRegenerationPresetId(selectedPreset?.id ?? "");
     setVideoRegenerationPresetName(selectedPreset?.name ?? "");
     setVideoRegenerationDraft(draft);
-  }, [colab.enabled, colab.loadProfilePresets, colab.profileDraft, colab.profileStatus, workflowModules, generationSnapshotForGenerator, flushVideoGenerationInputs, reportError]);
+  }, [activeColabAllowedLoras, colab.enabled, colab.loadProfilePresets, colab.profileDraft, colab.profileStatus, workflowModules, generationSnapshotForGenerator, flushVideoGenerationInputs, reportError]);
 
   const activeVideoRegenerationPresets = videoRegenerationDraft?.colabProfile
     ? colab.presetsByProfile[videoRegenerationDraft.colabProfile]
@@ -6027,11 +6035,15 @@ function CanvasWorkspace() {
         ?? collection.presets[0];
       const nextSettings = chosenPreset?.settings ?? colabWorkflowDefaultSettings(targetProfile);
       const allowedStyleLoras = nextSettings.styleLoras
-        .filter((slot) => isAllowedColabLoraName(slot.name))
+        .filter((slot) => isAllowedColabLoraName(slot.name, activeColabAllowedLoras))
         .map((slot) => ({ ...slot, applyToSecondary: false, applyToSecondPass: false }));
       const rawLora = nextSettings.loraName ?? "";
-      const nextLoraName = isAllowedColabLoraName(rawLora) ? rawLora : (colabWorkflowDefaultSettings(targetProfile).loraName ?? "");
-      const nextLoraBypassed = nextSettings.loraBypassed ?? !nextLoraName.trim();
+      const nextLoraName = isAllowedColabLoraName(rawLora, activeColabAllowedLoras)
+        ? rawLora
+        : (activeColabAllowedLoras[0] ?? "");
+      const nextLoraBypassed = nextLoraName.trim()
+        ? (nextSettings.loraBypassed ?? false)
+        : true;
       setSelectedVideoRegenerationPresetId(chosenPreset?.id ?? "");
       setVideoRegenerationPresetName(chosenPreset?.name ?? "");
       setVideoRegenerationDraft((current) => current && ({
@@ -6113,7 +6125,7 @@ function CanvasWorkspace() {
         useSnapshotSettings: false,
       };
     });
-  }, [colab.available, colab.enabled, colab.loadProfilePresets, colab.profileDraft, colab.profileStatus, h3DiffusionModelOptions, showGlobalNotice, videoRegenerationDraft, workflowModuleDefaults, workflowModules]);
+  }, [activeColabAllowedLoras, colab.available, colab.enabled, colab.loadProfilePresets, colab.profileDraft, colab.profileStatus, h3DiffusionModelOptions, showGlobalNotice, videoRegenerationDraft, workflowModuleDefaults, workflowModules]);
 
   const saveVideoRegenerationSettings = useCallback((asNew = false) => {
     if (!videoRegenerationDraft) return;
@@ -6124,12 +6136,12 @@ function CanvasWorkspace() {
     }
     const colabProfile = videoRegenerationDraft.colabProfile;
     if (colabProfile) {
-      if (settings.loraName?.trim() && !isAllowedColabLoraName(settings.loraName)) {
-        showGlobalNotice("无法保存：Colab 渠道 1采主 LoRA 仅允许选择预热 LoRA");
+      if (!settings.loraBypassed && settings.loraName?.trim() && !isAllowedColabLoraName(settings.loraName, activeColabAllowedLoras)) {
+        showGlobalNotice("无法保存：Colab 渠道 1采主 LoRA 仅允许选择本实例启动拉取的 LoRA");
         return;
       }
-      if (settings.styleLoras.some((slot) => !isAllowedColabLoraName(slot.name))) {
-        showGlobalNotice("无法保存：Colab 渠道风格 LoRA 仅允许选择预热 LoRA");
+      if (settings.styleLoras.some((slot) => !slot.bypassed && !isAllowedColabLoraName(slot.name, activeColabAllowedLoras))) {
+        showGlobalNotice("无法保存：Colab 渠道风格 LoRA 仅允许选择本实例启动拉取的 LoRA");
         return;
       }
     }
@@ -6175,7 +6187,7 @@ function CanvasWorkspace() {
     showGlobalNotice(
       `保存成功：${colabProfile ? `Colab（${COLAB_PROFILE_LABELS[colabProfile]}）` : ""}预设“${name}”已保存${next.defaultPresetId === id ? (colabProfile ? "，下次使用该 Colab 模型时自动套用" : "，下次 Alt＋重新生成自动套用") : ""}`,
     );
-  }, [colab.presetsByProfile, videoRegenerationDraft, selectedVideoRegenerationPresetId, videoRegenerationPresetName, videoRegenerationPresets, persistVideoRegenerationPresets, showGlobalNotice]);
+  }, [activeColabAllowedLoras, colab.presetsByProfile, videoRegenerationDraft, selectedVideoRegenerationPresetId, videoRegenerationPresetName, videoRegenerationPresets, persistVideoRegenerationPresets, showGlobalNotice]);
 
   const setDefaultVideoRegenerationPreset = useCallback(() => {
     const colabProfile = videoRegenerationDraft?.colabProfile;
@@ -6288,12 +6300,12 @@ function CanvasWorkspace() {
     }
     const isColabSubmission = colab.enabled && Boolean(draft.colabProfile);
     if (isColabSubmission) {
-      if (draft.loraName.trim() && !isAllowedColabLoraName(draft.loraName)) {
-        setNotice("Colab 渠道 1采主 LoRA 仅允许选择预热 LoRA");
+      if (!draft.loraBypassed && draft.loraName.trim() && !isAllowedColabLoraName(draft.loraName, activeColabAllowedLoras)) {
+        setNotice("Colab 渠道 1采主 LoRA 仅允许选择本实例启动拉取的 LoRA");
         return;
       }
-      if (draft.styleLoras.some((slot) => !isAllowedColabLoraName(slot.name))) {
-        setNotice("Colab 渠道风格 LoRA 仅允许选择预热 LoRA");
+      if (draft.styleLoras.some((slot) => !slot.bypassed && !isAllowedColabLoraName(slot.name, activeColabAllowedLoras))) {
+        setNotice("Colab 渠道风格 LoRA 仅允许选择本实例启动拉取的 LoRA");
         return;
       }
     }
@@ -6384,7 +6396,7 @@ function CanvasWorkspace() {
     } catch (error) {
       reportError(error);
     }
-  }, [colab.enabled, colab.profileStatus, executeVideoNode, regenerateGeneratedVideo, reportError, showGlobalNotice, videoRegenerationDraft, workflowModuleDefaults, workflowModules]);
+  }, [activeColabAllowedLoras, colab.enabled, colab.profileStatus, executeVideoNode, regenerateGeneratedVideo, reportError, showGlobalNotice, videoRegenerationDraft, workflowModuleDefaults, workflowModules]);
 
   const configureSecondarySample = useCallback((previewId: string) => {
     const previewNode = nodesSnapshot.current.find((node) => node.id === previewId);
@@ -13546,7 +13558,7 @@ function CanvasWorkspace() {
           ? [COLAB_PROFILE_MODELS[videoRegenerationDraft.colabProfile]]
           : h3DiffusionModelOptions}
         h3LoraOptions={videoRegenerationDraft?.colabProfile
-          ? (colab.loraOptions.length ? colab.loraOptions : [...COLAB_ALLOWED_LORAS])
+          ? activeColabAllowedLoras
           : h3LoraOptions}
         h3SamplerOptions={h3SamplerOptions}
         h3SchedulerOptions={h3SchedulerOptions}

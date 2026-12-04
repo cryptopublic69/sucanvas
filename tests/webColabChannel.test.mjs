@@ -39,6 +39,7 @@ const {
   isAllowedColabLoraName,
   loadColabVideoPresets,
   normalizeVideoChannel,
+  resolveColabAllowedLoras,
   resolveColabProfileForSnapshot,
   saveColabVideoPresets,
 } = await loadTsModule("../src/colab/presets.ts");
@@ -319,8 +320,59 @@ test("colab video presets seed workflow defaults and isolate per-model storage f
 test("isAllowedColabLoraName and colabPresetNodePatch keep local workflow and secondary settings untouched", () => {
   assert.equal(isAllowedColabLoraName("MinimaxH3\\pika_h3_flex_fl2va_comfy_bf16.safetensors"), true);
   assert.equal(isAllowedColabLoraName("minimaxh3/mysticxxx_mmh3-v1.safetensors"), true);
+  assert.equal(isAllowedColabLoraName("MinimaxH3\\H3_VBVR_Pro-V2.safetensors"), true);
   assert.equal(isAllowedColabLoraName("MinimaxH3/other.safetensors"), false);
   assert.equal(isAllowedColabLoraName(""), false);
+  assert.ok(COLAB_ALLOWED_LORAS.includes("MinimaxH3/H3_VBVR_Pro-V2.safetensors"));
+
+  const dynamicAllowed = ["MinimaxH3/StartupOnly_Lora.safetensors"];
+  assert.equal(isAllowedColabLoraName("minimaxh3\\startuponly_lora.safetensors", dynamicAllowed), true);
+  assert.equal(isAllowedColabLoraName(COLAB_ALLOWED_LORAS[0], dynamicAllowed), false);
+  assert.deepEqual(
+    resolveColabAllowedLoras({ available: true, allowedLoras: dynamicAllowed }, COLAB_ALLOWED_LORAS),
+    dynamicAllowed,
+  );
+  assert.deepEqual(
+    resolveColabAllowedLoras({ available: true, allowedLoras: [] }, COLAB_ALLOWED_LORAS),
+    [],
+  );
+  assert.deepEqual(
+    resolveColabAllowedLoras({ available: false, allowedLoras: [] }, []),
+    [...COLAB_ALLOWED_LORAS],
+  );
+
+  const storage = createMemoryStorage();
+  saveColabVideoPresets(storage, "triprism_turbofusion", {
+    defaultPresetId: "tp-custom",
+    presets: [
+      {
+        id: "tp-custom",
+        name: "TriPRISM Startup LoRA",
+        settings: {
+          ...colabWorkflowDefaultSettings("triprism_turbofusion"),
+          loraName: "MinimaxH3/StartupOnly_Lora.safetensors",
+          loraBypassed: false,
+          styleLoras: [
+            { name: "MinimaxH3/StartupOnly_Lora.safetensors", strength: 0.7, bypassed: false, applyToSecondary: true, applyToSecondPass: true },
+            { name: "MinimaxH3/DriveOnlyHidden.safetensors", strength: 0.5, bypassed: false, applyToSecondary: false, applyToSecondPass: false },
+          ],
+        },
+      },
+    ],
+  }, dynamicAllowed);
+  const loadedDynamic = loadColabVideoPresets(storage, "triprism_turbofusion", parseSettings, dynamicAllowed);
+  assert.equal(loadedDynamic.presets[0].settings.loraName, "MinimaxH3/StartupOnly_Lora.safetensors");
+  assert.equal(loadedDynamic.presets[0].settings.loraBypassed, false);
+  assert.equal(loadedDynamic.presets[0].settings.styleLoras[0].bypassed, false);
+  assert.equal(loadedDynamic.presets[0].settings.styleLoras[1].bypassed, true);
+
+  const triprismDefaults = colabWorkflowDefaultSettings("triprism_turbofusion");
+  assert.equal(triprismDefaults.primaryVideoSteps, 8);
+  assert.equal(triprismDefaults.primaryAudioSteps, 8);
+  assert.equal(triprismDefaults.colabScheduler, "beta57");
+  assert.equal(triprismDefaults.loraBypassed, true);
+  assert.deepEqual(triprismDefaults.styleLoras, []);
+  assert.equal(triprismDefaults.diffusionModelName, COLAB_PROFILE_MODELS.triprism_turbofusion);
 
   const nodeContent = {
     workflowModuleId: "local:custom-module",
@@ -360,6 +412,14 @@ test("disabling colab module cleanly falls back legacy colab nodes to local whil
   assert.equal(
     colabGeneratedVideoWorkflowLabel("colab:minimax-h3-fla-v3-ss", "cobijada"),
     "Colab 专用 · Cobijada (Fla V3.1 1采 SS)",
+  );
+  assert.equal(
+    resolveColabProfileForSnapshot("", COLAB_PROFILE_MODELS.triprism_turbofusion, null, ""),
+    "triprism_turbofusion",
+  );
+  assert.equal(
+    colabGeneratedVideoWorkflowLabel("colab:minimax-h3-fla-v3-ss", "triprism_turbofusion"),
+    "Colab 专用 · TriPRISM-TurboFusion (Fla V3.1 1采 SS)",
   );
 });
 
@@ -605,4 +665,5 @@ test("video regeneration dialog exposes local/colab channel switch and preserves
   assert.match(appSource, /channel:\s*snapshotOverride\?\.channel\s*\?\?\s*currentGeneratorSnapshot\.channel/);
   assert.match(appSource, /const isColabSubmission = colab\.enabled && Boolean\(draft\.colabProfile\);/);
   assert.match(appSource, /channel:\s*isColabSubmission\s*\?\s*"colab"\s*:\s*"local"/);
+  assert.match(dialogSource, /\.\.\.\(!colabProfile && selectedPrimaryLora && !catalogPrimaryLora/);
 });

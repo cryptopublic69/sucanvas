@@ -45,7 +45,7 @@ export function StyleLoraEditor({ slots, options, hasSecondStage, onChange, rend
           }
         }}>
         <button type="button" className="nodrag video-lora-select-toggle"
-          disabled={!options.length} aria-label={`风格 LoRA ${index + 1}`} aria-haspopup="menu" aria-expanded={openIndex === index}
+          disabled={!options.length && slot.bypassed} aria-label={`风格 LoRA ${index + 1}`} aria-haspopup="menu" aria-expanded={openIndex === index}
           title={slot.name || "风格化 LoRA 未设置"}
           onClick={() => setOpenIndex((current) => current === index ? null : index)}>
           <span>{slot.bypassed ? "不使用 LoRA" : options.some((name) => sameName(name, slot.name))

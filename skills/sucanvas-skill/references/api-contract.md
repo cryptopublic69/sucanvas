@@ -11,12 +11,12 @@ Returns:
 - `features`: `{ assetReplace: true, nodeReplace: true, nodeDelete: true, edgeMutations: true, nodePatch: true, nodeLookup: true, nodeLocate: true, nodeDownload: true, promptVersionControl: true }` (use for capability detection before invoking canvas mutation, node lookup, node download, prompt version control, or live UI locate commands)
 - `kinds`: `["h3-video", "external-video"]`
 - `channels.local`: `{ configured, inputDirectoryConfigured, outputDirectoryConfigured, defaultSampler, defaultScheduler, samplerOptions, schedulerOptions }`
-- `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, defaultSampler, defaultScheduler, samplerOptions, schedulerOptions, error }`
+- `channels.colab`: `{ configured, reachable, available, effectiveProfile, label, diffusionModelName, allowedLoras, defaultSampler, defaultScheduler, samplerOptions, schedulerOptions, error }` (`allowedLoras` dynamically reflects startup-pulled LoRAs reported by Colab `sucanvas_colab_profile.json`)
 - `channels.jimeng-cn` / `channels.dreamina-jp` / `channels.libtv` / `channels.lovart`: `{ label, installed, loggedIn, ready, statusText, error, defaultModelId, modelIds }`
 - `externalProviders`: full `ProviderStatusSnapshot[]` array including each provider's `models[]` (`id`, `label`, `series`, `resolutions`, `defaultResolution`, `minDuration`, `maxDuration`, `defaultDuration`, `aspectRatios`, `modes`, `supportsAudioToggle`, `maxImages`, `maxVideos`, `maxAudios`, `maxPromptLength`)
 - `workflows`: active `video-generation` modules (`id`, `name`, `variant`, `revision`, `isDefault`, `defaultDiffusionModelName`)
 - `presets.local`: `{ defaultPresetId, items: [{ id, name, isDefault, summary }] }`
-- `presets.colab.dasiwa` / `presets.colab.cobijada`: `{ defaultPresetId, items: [...] }`
+- `presets.colab.dasiwa` / `presets.colab.cobijada` / `presets.colab.triprism_turbofusion`: `{ defaultPresetId, items: [...] }`
 
 ### 2. List & create canvases
 - `GET /v1/agent/canvases?query=<keyword>&includeFolders=true|false`

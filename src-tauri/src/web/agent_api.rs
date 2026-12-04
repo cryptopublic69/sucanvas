@@ -23,7 +23,7 @@ use crate::{
         workflow::{
             colab_profile_for_model, colab_profile_spec, normalize_colab_sampler,
             normalize_colab_scheduler, COLAB_ALLOWED_LORAS, COLAB_DEFAULT_SAMPLER,
-            COLAB_DEFAULT_SCHEDULER, COLAB_WORKFLOW_LABEL,
+            COLAB_DEFAULT_SCHEDULER, COLAB_TRIPRISM_PROFILE, COLAB_WORKFLOW_LABEL,
         },
     },
     commands,
@@ -583,6 +583,7 @@ fn colab_seeded_collection(profile: &str) -> StoredPresetCollection {
         return StoredPresetCollection::default();
     };
     let seeded_id = format!("colab-default-{}", spec.id);
+    let is_triprism = spec.id == COLAB_TRIPRISM_PROFILE;
     StoredPresetCollection {
         presets: vec![StoredPresetEntry {
             id: seeded_id.clone(),
@@ -591,8 +592,8 @@ fn colab_seeded_collection(profile: &str) -> StoredPresetCollection {
                 primary_resolution_megapixels: 0.8,
                 secondary_resolution_megapixels: 0.7,
                 primary_upscale_factor: 1.0,
-                primary_video_steps: 5,
-                primary_audio_steps: 5,
+                primary_video_steps: if is_triprism { 8 } else { 5 },
+                primary_audio_steps: if is_triprism { 8 } else { 5 },
                 secondary_scheduler_steps: 4,
                 primary_brightness: 1.0,
                 primary_contrast: 0.8,
@@ -603,21 +604,29 @@ fn colab_seeded_collection(profile: &str) -> StoredPresetCollection {
                 diffusion_model_name: Some(spec.diffusion_model_name.to_owned()),
                 lora_name: Some(COLAB_ALLOWED_LORAS[0].to_owned()),
                 lora_strength: 0.6,
-                lora_bypassed: Some(false),
+                lora_bypassed: Some(is_triprism),
                 secondary_lora_name: None,
                 secondary_lora_strength: None,
                 secondary_lora_bypassed: Some(true),
-                style_loras: vec![H3StyleLora {
-                    name: COLAB_ALLOWED_LORAS[1].to_owned(),
-                    strength: 0.35,
-                    bypassed: false,
-                    apply_to_secondary: false,
-                    apply_to_second_pass: Some(false),
-                }],
+                style_loras: if is_triprism {
+                    Vec::new()
+                } else {
+                    vec![H3StyleLora {
+                        name: COLAB_ALLOWED_LORAS[1].to_owned(),
+                        strength: 0.35,
+                        bypassed: false,
+                        apply_to_secondary: false,
+                        apply_to_second_pass: Some(false),
+                    }]
+                },
                 sampler_name: None,
                 scheduler: None,
                 colab_sampler: Some(COLAB_DEFAULT_SAMPLER.to_owned()),
-                colab_scheduler: Some(COLAB_DEFAULT_SCHEDULER.to_owned()),
+                colab_scheduler: Some(if is_triprism {
+                    "beta57".to_owned()
+                } else {
+                    COLAB_DEFAULT_SCHEDULER.to_owned()
+                }),
             },
         }],
         default_preset_id: seeded_id,
@@ -880,7 +889,7 @@ fn infer_node_preset_collection(
             .get("workflowModuleRevision")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| matches!(*s, "dasiwa" | "cobijada"))
+            .filter(|s| matches!(*s, "dasiwa" | "cobijada" | "triprism_turbofusion"))
             .map(str::to_owned);
         let inferred_from_model = content
             .get("generationDiffusionModelName")
@@ -973,6 +982,7 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
     let local_presets = load_local_presets(&settings);
     let dasiwa_presets = load_colab_presets(&settings, "dasiwa");
     let cobijada_presets = load_colab_presets(&settings, "cobijada");
+    let triprism_presets = load_colab_presets(&settings, "triprism_turbofusion");
     let defaults = load_workflow_module_defaults(&settings);
     let default_ref_module_id = defaults
         .get("video-generation:reference-to-video")
@@ -1103,6 +1113,10 @@ async fn get_capabilities(State(state): State<WebState>) -> Response {
                 "cobijada": {
                     "defaultPresetId": cobijada_presets.default_preset_id,
                     "items": cobijada_presets.presets.iter().map(|preset| preset_summary_json(preset, &cobijada_presets.default_preset_id)).collect::<Vec<_>>(),
+                },
+                "triprism_turbofusion": {
+                    "defaultPresetId": triprism_presets.default_preset_id,
+                    "items": triprism_presets.presets.iter().map(|preset| preset_summary_json(preset, &triprism_presets.default_preset_id)).collect::<Vec<_>>(),
                 },
             }
         }
@@ -5016,6 +5030,7 @@ fn default_submit_input(server_url: &str, client_id: &str) -> ComfySubmitInput {
         colab_profile: String::new(),
         colab_sampler: None,
         colab_scheduler: None,
+        colab_allowed_loras: None,
         sampler_name: None,
         scheduler: None,
         ss_password: String::new(),
@@ -5660,46 +5675,48 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
     };
     let workflow_defaults = load_workflow_module_defaults(&settings);
 
-    let (target_server_url, colab_profile_id, colab_diffusion_model) = if external_provider.is_some() {
-        (String::new(), None, None)
-    } else if channel == "colab" {
-        let profile = inspect_colab_profile(&state, false).await;
-        if !profile.configured {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "管理员尚未配置 Colab ComfyUI 服务地址",
-            );
-        }
-        if !profile.reachable {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                profile
-                    .error
-                    .unwrap_or_else(|| "Colab 实例当前未运行或无法连接".to_owned()),
-            );
-        }
-        let Some(effective_profile) = profile.effective_profile else {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                profile
-                    .error
-                    .unwrap_or_else(|| "未能识别当前 Colab 档位".to_owned()),
-            );
+    let (target_server_url, colab_profile_id, colab_diffusion_model, colab_allowed_loras) =
+        if external_provider.is_some() {
+            (String::new(), None, None, None)
+        } else if channel == "colab" {
+            let profile = inspect_colab_profile(&state, false).await;
+            if !profile.configured {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "管理员尚未配置 Colab ComfyUI 服务地址",
+                );
+            }
+            if !profile.reachable {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    profile
+                        .error
+                        .unwrap_or_else(|| "Colab 实例当前未运行或无法连接".to_owned()),
+                );
+            }
+            let Some(effective_profile) = profile.effective_profile else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    profile
+                        .error
+                        .unwrap_or_else(|| "未能识别当前 Colab 档位".to_owned()),
+                );
+            };
+            (
+                state.config.colab_comfy_url.clone(),
+                Some(effective_profile),
+                Some(profile.diffusion_model_name),
+                Some(profile.allowed_loras),
+            )
+        } else {
+            if state.config.comfy_url.trim().is_empty() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "请先在基础设置中配置本地 ComfyUI 服务地址",
+                );
+            }
+            (state.config.comfy_url.clone(), None, None, None)
         };
-        (
-            state.config.colab_comfy_url.clone(),
-            Some(effective_profile),
-            Some(profile.diffusion_model_name),
-        )
-    } else {
-        if state.config.comfy_url.trim().is_empty() {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "请先在基础设置中配置本地 ComfyUI 服务地址",
-            );
-        }
-        (state.config.comfy_url.clone(), None, None)
-    };
 
     let requested_preset = input
         .preset
@@ -5781,6 +5798,7 @@ async fn submit_job(State(state): State<WebState>, Json(input): Json<SubmitJobIn
         submit_input.colab_mode = true;
         submit_input.colab_profile = colab_profile_id.clone().unwrap_or_default();
         submit_input.diffusion_model_name = colab_diffusion_model.clone().unwrap_or_default();
+        submit_input.colab_allowed_loras = colab_allowed_loras;
         submit_input.ss_password = state.config.colab_ss_password.clone();
         submit_input.secondary_sampling_enabled = false;
     }

@@ -4,7 +4,7 @@ import type {
   VideoRegenerationSettings,
 } from "../video/videoRegenerationPresets";
 
-export type ColabProfileId = "dasiwa" | "cobijada";
+export type ColabProfileId = "dasiwa" | "cobijada" | "triprism_turbofusion";
 
 export type ColabProfileOption = "" | ColabProfileId;
 
